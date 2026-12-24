@@ -1,0 +1,477 @@
+// Remote (PeerJS) simulation tests for Rank & Guess.
+// No dependencies: each player runs the real js/*.js in its own vm context
+// with a fake DOM, a fake Peer hub wiring the contexts together, and a
+// shared virtual clock so timers (pick/guess/auto-advance) run instantly.
+//
+// Run: node tests/remote-simulation.test.js
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+const assert = require('assert');
+
+const ROOT = path.join(__dirname, '..');
+const SCRIPTS = ['js/prompts.js', 'js/sounds.js', 'js/network.js', 'js/game.js']
+  .map(f => fs.readFileSync(path.join(ROOT, f), 'utf8'));
+
+let passed = 0;
+function check(name, cond) {
+  assert(cond, name);
+  passed++;
+  console.log('  ok -', name);
+}
+
+// ---------- virtual clock ----------
+const clock = {
+  now: 0, seq: 0, timers: new Map(),
+  reset() { this.now = 0; this.timers.clear(); },
+  setTimeout(fn, ms = 0, ...a) {
+    const id = ++this.seq;
+    this.timers.set(id, { id, time: this.now + ms, fn, a, interval: 0 });
+    return id;
+  },
+  setInterval(fn, ms = 0, ...a) {
+    const id = ++this.seq;
+    this.timers.set(id, { id, time: this.now + ms, fn, a, interval: ms });
+    return id;
+  },
+  clear(id) { this.timers.delete(id); },
+};
+async function flush() {
+  for (let i = 0; i < 30; i++) await Promise.resolve();
+  await new Promise(r => setImmediate(r));
+  for (let i = 0; i < 30; i++) await Promise.resolve();
+}
+async function advance(ms) {
+  const target = clock.now + ms;
+  for (;;) {
+    let next = null;
+    for (const t of clock.timers.values()) {
+      if (t.time <= target && (!next || t.time < next.time || (t.time === next.time && t.id < next.id))) next = t;
+    }
+    if (!next) break;
+    clock.now = next.time;
+    if (next.interval) next.time = clock.now + next.interval;
+    else clock.timers.delete(next.id);
+    next.fn(...next.a);
+    await flush();
+  }
+  clock.now = target;
+  await flush();
+}
+
+// ---------- fake DOM ----------
+class El {
+  constructor(sel) {
+    this.sel = sel;
+    this.style = {};
+    this.dataset = {};
+    this.value = '';
+    this.textContent = '';
+    this.innerHTML = '';
+    this.disabled = false;
+    this.children = [];
+    this.listeners = {};
+    this.onclick = null;
+    this._classes = new Set();
+    this._childCache = new Map();
+    const classes = this._classes;
+    this.classList = {
+      add: (...c) => c.forEach(x => classes.add(x)),
+      remove: (...c) => c.forEach(x => classes.delete(x)),
+      toggle: (c, force) => { if (force === undefined) force = !classes.has(c); force ? classes.add(c) : classes.delete(c); },
+      contains: c => classes.has(c),
+    };
+  }
+  get parentElement() {
+    if (!this._parent) this._parent = new El(this.sel + ':parent');
+    return this._parent;
+  }
+  addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+  click() {
+    if (this.disabled) return; // browsers: click() on a disabled button is a no-op
+    (this.listeners.click || []).forEach(fn => fn({ target: this, preventDefault() {} }));
+    if (this.onclick) this.onclick({ target: this, preventDefault() {} });
+  }
+  closest() { return this; }
+  querySelector(sel) {
+    if (!this._childCache.has(sel)) this._childCache.set(sel, new El(this.sel + ' ' + sel));
+    return this._childCache.get(sel);
+  }
+  querySelectorAll() { return []; }
+  appendChild(c) { this.children.push(c); return c; }
+  remove() {}
+  focus() {}
+  select() {}
+  setPointerCapture() {}
+  getBoundingClientRect() { return { top: 0, left: 0, width: 100, height: 10 }; }
+  getContext() {
+    return new Proxy({}, { get: (t, k) => (k in t ? t[k] : () => {}), set: () => true });
+  }
+}
+function fakeBtn(index) {
+  const b = new El('button');
+  b.dataset.index = String(index);
+  return b;
+}
+
+// ---------- fake Peer hub ----------
+function makePeerClass(hub) {
+  class FakeConn {
+    constructor(peerId, metadata) {
+      this.peer = peerId;
+      this.metadata = metadata || {};
+      this.open = false;
+      this.handlers = {};
+      this.other = null;
+    }
+    on(ev, fn) { (this.handlers[ev] ||= []).push(fn); }
+    emit(ev, ...a) { (this.handlers[ev] || []).forEach(fn => fn(...a)); }
+    send(data) {
+      if (!this.open || !this.other) return;
+      const wire = JSON.parse(JSON.stringify(data)); // simulate the wire
+      const other = this.other;
+      queueMicrotask(() => other.emit('data', wire));
+    }
+    close() {
+      if (!this.open) return;
+      this.open = false;
+      const other = this.other;
+      queueMicrotask(() => { if (other) { other.open = false; other.emit('close'); } });
+    }
+  }
+  class FakePeer {
+    constructor(id) {
+      this.id = id || `peer-${++hub.seq}`;
+      this.handlers = {};
+      this.conns = [];
+      if (hub.peers.has(this.id)) {
+        queueMicrotask(() => this.emit('error', { type: 'unavailable-id', message: 'taken' }));
+      } else {
+        hub.peers.set(this.id, this);
+        queueMicrotask(() => this.emit('open', this.id));
+      }
+    }
+    on(ev, fn) { (this.handlers[ev] ||= []).push(fn); }
+    emit(ev, ...a) { (this.handlers[ev] || []).forEach(fn => fn(...a)); }
+    connect(remoteId, opts = {}) {
+      const mine = new FakeConn(remoteId, opts.metadata);
+      const theirs = new FakeConn(this.id, opts.metadata);
+      mine.other = theirs; theirs.other = mine;
+      this.conns.push(mine);
+      const remote = hub.peers.get(remoteId);
+      queueMicrotask(() => {
+        if (!remote) { mine.emit('error', new Error('peer-unavailable')); return; }
+        remote.conns.push(theirs);
+        remote.emit('connection', theirs); // host registers its open handler here
+        mine.open = true; theirs.open = true;
+        theirs.emit('open');
+        mine.emit('open');
+      });
+      return mine;
+    }
+    destroy() {
+      hub.peers.delete(this.id);
+      this.conns.forEach(c => { c.open = false; if (c.other) c.other.open = false; });
+    }
+  }
+  return FakePeer;
+}
+
+// ---------- player context ----------
+function makePlayer(hub) {
+  const registry = new Map();
+  const el = sel => {
+    if (!registry.has(sel)) registry.set(sel, new El(sel));
+    return registry.get(sel);
+  };
+  const store = new Map();
+  const sandbox = {
+    console,
+    Peer: makePeerClass(hub),
+    document: {
+      querySelector: el,
+      querySelectorAll: () => [],
+      getElementById: id => el('#' + id),
+      createElement: tag => new El(tag),
+    },
+    window: {
+      location: { search: '', origin: 'http://test', pathname: '/' },
+      history: { replaceState() {} },
+      innerWidth: 800, innerHeight: 600,
+    },
+    navigator: { vibrate() {} },
+    localStorage: {
+      getItem: k => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => store.set(k, String(v)),
+    },
+    alert: msg => { throw new Error('unexpected alert: ' + msg); },
+    Image: class {},
+    URL, URLSearchParams,
+    requestAnimationFrame: () => 0,
+    setTimeout: (fn, ms, ...a) => clock.setTimeout(fn, ms, ...a),
+    clearTimeout: id => clock.clear(id),
+    setInterval: (fn, ms, ...a) => clock.setInterval(fn, ms, ...a),
+    clearInterval: id => clock.clear(id),
+  };
+  vm.createContext(sandbox);
+  for (const code of SCRIPTS) vm.runInContext(code, sandbox);
+  vm.runInContext(
+    'globalThis.__t = { Network, esc, startTimer, hostHandleMessage,' +
+    ' clientHandleMessage, clientShowGuessScreen, networkShowResults,' +
+    ' recordNetworkGuess, buildGuessOptions, showGuessScreen,' +
+    ' get state() { return state; } };',
+    sandbox);
+  return { sandbox, el, t: sandbox.__t };
+}
+
+async function hostRoom(player, name) {
+  player.el('#lobby-name-input').value = name;
+  player.el('#host-game-btn').click();
+  await flush();
+  return player.t.Network.roomCode;
+}
+async function joinRoom(player, name, code) {
+  player.el('#lobby-name-input').value = name;
+  player.el('#room-code-input').value = code;
+  player.el('#join-game-btn').click();
+  await flush();
+}
+
+// ---------- 1. escaping ----------
+async function testEscaping() {
+  console.log('escaping');
+  clock.reset();
+  const hub = { peers: new Map(), seq: 0 };
+  const p = makePlayer(hub);
+  check('esc() escapes <>&"\'', p.t.esc(`<script>"a" & 'b'</script>`) ===
+    '&lt;script&gt;&quot;a&quot; &amp; &#39;b&#39;&lt;/script&gt;');
+
+  // Guess options with quotes/HTML use data-index, never raw markup.
+  p.t.state.networkMode = 'client';
+  p.t.clientShowGuessScreen({
+    options: ['a"b<c>', "it's <b>bold</b>", 'plain', 'x & y'],
+    ranking: ['<img src=x onerror=alert(1)>'],
+    roundLabel: 'Round 1/2', guessers: ['Me'], ranker: 'Ranker', timerSeconds: 60,
+  });
+  const html = p.el('#guess-options').innerHTML;
+  check('guess options escaped', html.includes('a&quot;b&lt;c&gt;') && !html.includes('a"b<c>'));
+  check('guess options use data-index only', html.includes('data-index="0"') && !html.includes('data-prompt'));
+  check('ranking names escaped', p.el('#ranking-reveal').innerHTML.includes('&lt;img') &&
+    !p.el('#ranking-reveal').innerHTML.includes('<img'));
+  check('guess timer visible', p.el('#guess-timer').style.display === 'flex');
+
+  // Local guess screen resets submit-button state left by network screens.
+  const st = p.t.state;
+  st.networkMode = 'local';
+  st.players = ['A', 'B', 'C'];
+  st.rankerIndex = 0;
+  st.currentPrompt = 'Correct "prompt"';
+  st.decoyPrompts = [];
+  st._decoyForPrompt = null;
+  st.promptPool = ['Correct "prompt"', 'd1', 'd2', 'd3'].map(text => ({ text, creator: null }));
+  st.guesses = {};
+  st.currentRanking = ['B', 'C'];
+  p.el('#submit-guesses-btn').style.display = 'none';
+  p.el('#submit-guesses-btn').disabled = false;
+  p.t.showGuessScreen();
+  check('local guess screen resets submit button',
+    p.el('#submit-guesses-btn').style.display === '' &&
+    p.el('#submit-guesses-btn').disabled === true);
+  check('local options authoritative + escaped',
+    st.currentGuessOptions.length === 4 &&
+    p.el('#guess-options').innerHTML.includes('Correct &quot;prompt&quot;'));
+  clock.reset();
+}
+
+// ---------- 2. timer expiry fires exactly once ----------
+async function testTimerExpiry() {
+  console.log('timer expiry');
+  clock.reset();
+  const hub = { peers: new Map(), seq: 0 };
+  const p = makePlayer(hub);
+  let fired = 0;
+  p.t.startTimer(2, p.el('#guess-timer-fill'), p.el('#guess-timer-text'), p.el('#guess-timer'),
+    () => { fired++; });
+  await advance(1500);
+  check('timer not fired early', fired === 0);
+  await advance(5000);
+  check('timer expiry fired exactly once', fired === 1);
+}
+
+// ---------- 3. duplicate-name join rejects ----------
+async function testDuplicateName() {
+  console.log('duplicate-name join');
+  clock.reset();
+  const hub = { peers: new Map(), seq: 0 };
+  const host = makePlayer(hub);
+  const code = await hostRoom(host, 'Host');
+  check('host room created', !!code);
+
+  const dup = makePlayer(hub);
+  await joinRoom(dup, 'Host', code); // same name as host
+  const err = dup.el('#lobby-join-error');
+  check('duplicate name rejected with host error', /Name already taken/.test(err.textContent));
+  check('join button re-enabled after rejection', dup.el('#join-game-btn').disabled === false);
+  check('duplicate client did not enter lobby', dup.t.state.networkMode !== 'client');
+
+  const ok = makePlayer(hub);
+  await joinRoom(ok, 'Alice', code);
+  check('normal join resolves on ack', ok.t.state.networkMode === 'client');
+  check('joined ack rendered player list', ok.el('#lobby-player-list').innerHTML.includes('Host') &&
+    ok.el('#lobby-player-list').innerHTML.includes('Alice'));
+  clock.reset();
+}
+
+// ---------- 4. full remote game: 3 players, 2 rounds, 6 turns ----------
+async function testFullGame() {
+  console.log('full remote game (3 players, 2 rounds, 6 turns)');
+  clock.reset();
+  const hub = { peers: new Map(), seq: 0 };
+  const names = ['Host', 'Al<ice', 'Bob']; // HTML in a name, on purpose
+  const players = {};
+  for (const n of names) players[n] = makePlayer(hub);
+  const host = players.Host;
+
+  const code = await hostRoom(host, 'Host');
+  await joinRoom(players['Al<ice'], 'Al<ice', code);
+  await joinRoom(players.Bob, 'Bob', code);
+  check('all 3 in lobby', host.t.Network.playerCount === 3);
+  check('lobby names escaped', host.el('#lobby-player-list').innerHTML.includes('Al&lt;ice') &&
+    !host.el('#lobby-player-list').innerHTML.includes('Al<ice'));
+
+  // Count result/gameover broadcasts from the host.
+  const counts = { result: 0, gameover: 0 };
+  const origBroadcast = host.t.Network.broadcast;
+  host.t.Network.broadcast = msg => {
+    if (counts[msg.type] !== undefined) counts[msg.type]++;
+    return origBroadcast(msg);
+  };
+
+  host.el('#lobby-start-btn').click();
+  await flush();
+  check('game started, host picking first', host.t.state.networkMode === 'host' &&
+    host.t.state.players.length === 3);
+
+  const rankersSeen = [];
+  for (let turn = 1; turn <= 6; turn++) {
+    const hs = host.t.state;
+    const ranker = hs.players[hs.rankerIndex];
+    rankersSeen.push(ranker);
+    const rankerP = players[ranker];
+    const guessers = names.filter(n => n !== ranker);
+
+    // Ranker picks prompt option 0.
+    check(`turn ${turn}: pick timer visible for ranker ${ranker}`,
+      rankerP.el('#pick-timer').style.display === 'flex');
+    rankerP.el('#prompt-pick-options').onclick({ target: fakeBtn(0) });
+    rankerP.el('#pick-prompt-btn').click();
+    await flush();
+    // Duplicate pick must be ignored (once-guard).
+    rankerP.el('#pick-prompt-btn').click();
+    await flush();
+
+    // Ranker confirms ranking.
+    rankerP.el('#confirm-ranking-btn').click();
+    await flush();
+    rankerP.el('#confirm-ranking-btn').click(); // duplicate, ignored
+    await flush();
+
+    // Authoritative options: 4 unique, correct prompt included.
+    const options = hs.currentGuessOptions;
+    check(`turn ${turn}: 4 unique options incl. correct prompt`,
+      options.length === 4 && new Set(options).size === 4 && options.includes(hs.currentPrompt));
+    for (const g of guessers) {
+      const html = players[g].el('#guess-options').innerHTML;
+      check(`turn ${turn}: guesser ${g} sees 4 escaped options + timer`,
+        (html.match(/guess-option/g) || []).length === 4 &&
+        html.includes(host.t.esc(hs.currentPrompt)) &&
+        !html.includes('data-prompt') &&
+        players[g].el('#guess-timer').style.display === 'flex');
+    }
+
+    if (turn === 1) {
+      // Invalid guesses are rejected: wrong sender peer, non-option prompt.
+      const clientGuesser = guessers.find(g => g !== 'Host');
+      host.t.hostHandleMessage('bogus-peer',
+        { type: 'guessed', playerName: clientGuesser, prompt: hs.currentPrompt });
+      check('guess from wrong peer rejected', !hs.guesses[clientGuesser]);
+      host.t.hostHandleMessage(hs.peerMap[clientGuesser],
+        { type: 'guessed', playerName: clientGuesser, prompt: 'not an option' });
+      check('non-option guess rejected', !hs.guesses[clientGuesser]);
+      host.t.hostHandleMessage(hs.peerMap[ranker],
+        { type: 'guessed', playerName: ranker, prompt: hs.currentPrompt });
+      check('ranker guess rejected', !hs.guesses[ranker]);
+    }
+
+    // Every guesser (host included, via recordNetworkGuess) guesses correctly.
+    const correctIdx = options.indexOf(hs.currentPrompt);
+    for (const g of guessers) {
+      players[g].el('#guess-options').onclick({ target: fakeBtn(correctIdx) });
+      await flush();
+      check(`turn ${turn}: guess recorded for ${g}`, hs.guesses[g] === hs.currentPrompt);
+    }
+
+    await advance(600); // 500ms results delay
+    check(`turn ${turn}: exactly one result broadcast`, counts.result === turn);
+    check(`turn ${turn}: host Next hidden in network mode`,
+      host.el('#next-round-btn').style.display === 'none');
+    // Duplicate results / advance attempts do nothing.
+    host.t.networkShowResults();
+    host.el('#next-round-btn').click();
+    await flush();
+    check(`turn ${turn}: duplicate result/Next ignored`, counts.result === turn);
+
+    await advance(8000); // auto-advance owns the next turn
+  }
+
+  check('host and client rankers both covered',
+    rankersSeen.includes('Host') && rankersSeen.some(r => r !== 'Host'));
+  check('6 turns played (2 rounds x 3 players)', counts.result === 6);
+  check('gameover broadcast exactly once', counts.gameover === 1);
+  check('host reached gameover screen', host.el('#screen-gameover').classList.contains('active'));
+  await advance(30000);
+  check('no extra results/gameovers after game end', counts.result === 6 && counts.gameover === 1);
+}
+
+// ---------- 5. guess timer expiry: auto-guess + host authoritative expiry ----------
+async function testGuessExpiry() {
+  console.log('guess timer expiry (auto-guess / authoritative)');
+  clock.reset();
+  const hub = { peers: new Map(), seq: 0 };
+  const host = makePlayer(hub), alice = makePlayer(hub), bob = makePlayer(hub);
+  const code = await hostRoom(host, 'Host');
+  await joinRoom(alice, 'Alice', code);
+  await joinRoom(bob, 'Bob', code);
+  let results = 0;
+  const orig = host.t.Network.broadcast;
+  host.t.Network.broadcast = m => { if (m.type === 'result') results++; return orig(m); };
+  host.el('#lobby-start-btn').click();
+  await flush();
+  host.el('#prompt-pick-options').onclick({ target: fakeBtn(0) });
+  host.el('#pick-prompt-btn').click();
+  await flush();
+  host.t.state.timerSeconds = 3; // short guess timer for this turn
+  host.el('#confirm-ranking-btn').click();
+  await flush();
+  check('guessers got 3s timer', alice.el('#guess-timer').style.display === 'flex');
+  await advance(10000); // nobody guesses: auto-guess + authoritative expiry
+  check('expiry filled guesses and showed one result', results === 1 &&
+    !!host.t.state.guesses.Alice && !!host.t.state.guesses.Bob);
+  await advance(8000); // auto-advance to turn 2, still no duplicate result
+  check('no duplicate result after expiry advance', results === 1);
+  clock.reset();
+}
+
+(async () => {
+  await testEscaping();
+  await testTimerExpiry();
+  await testDuplicateName();
+  await testFullGame();
+  await testGuessExpiry();
+  console.log(`\nALL PASS (${passed} checks)`);
+})().catch(err => {
+  console.error('\nFAIL:', err.message);
+  console.error(err.stack);
+  process.exit(1);
+});
