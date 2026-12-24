@@ -34,6 +34,8 @@ jobs:
           mkdir _site
           cp -r index.html css js _site/
           if [ -d assets ]; then cp -r assets _site/; fi
+          # One build ID for every local asset URL and both ends of the protocol.
+          sed -i "s/rg-build-v3/${GITHUB_SHA}/g" _site/index.html _site/js/network.js _site/js/game.js
       - uses: actions/upload-pages-artifact@v3
         with:
           path: _site
