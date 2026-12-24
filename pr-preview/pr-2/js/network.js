@@ -31,15 +31,22 @@ const Network = (() => {
     return Array.from({length: 4}, () => c[Math.floor(Math.random() * c.length)]).join('');
   }
 
-  const RESERVED_NAMES = new Set(['__proto__', 'constructor', 'prototype', 'toString', 'valueOf', 'hasOwnProperty']);
-  function isReservedName(name) { return RESERVED_NAMES.has(String(name || '').trim()); }
+  const RESERVED_NAMES = new Set([...Object.getOwnPropertyNames(Object.prototype), 'prototype']);
+  function normalizeName(name) {
+    if (typeof name !== 'string' || !name.trim() || name.trim().length > 20) {
+      throw new Error('Enter a name of 1–20 characters');
+    }
+    name = name.trim();
+    if (RESERVED_NAMES.has(name)) throw new Error('That name is reserved - pick a different one');
+    return name;
+  }
 
   function on(event, fn) { handlers[event] = fn; }
   function emit(event, ...args) { if (handlers[event]) handlers[event](...args); }
 
   function createRoom(name) {
     return new Promise((resolve, reject) => {
-      if (isReservedName(name)) return reject(new Error('That name is reserved - pick a different one'));
+      name = normalizeName(name);
       _myName = name;
       roomCode = generateCode();
       _isHost = true;
@@ -69,15 +76,17 @@ const Network = (() => {
   function handleIncoming(conn) {
     log('Incoming connection from', conn.peer);
     conn.on('open', () => {
-      const playerName = conn.metadata?.name || 'Player';
-      log('Connection open:', playerName);
-
-      // Check for duplicate names
-      if (isReservedName(playerName)) {
-        conn.send({ type: 'error', message: 'That name is reserved - pick a different one' });
+      let playerName;
+      try {
+        playerName = normalizeName(conn.metadata?.name);
+      } catch (err) {
+        conn.send({ type: 'error', message: err.message });
         setTimeout(() => conn.close(), 100);
         return;
       }
+      log('Connection open:', playerName);
+
+      // Check for duplicate, normalised names
       const taken = playerName === _myName ||
         Array.from(connections.values()).some(c => c.name === playerName);
       if (taken) {
@@ -99,7 +108,7 @@ const Network = (() => {
 
   function joinRoom(code, name) {
     return new Promise((resolve, reject) => {
-      if (isReservedName(name)) return reject(new Error('That name is reserved - pick a different one'));
+      name = normalizeName(name);
       _myName = name;
       roomCode = code.toUpperCase();
       _isHost = false;

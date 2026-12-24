@@ -24,7 +24,7 @@ let state = {
   totalRounds: 2,               // 1 round = everyone ranks once
   timerSeconds: 120,
   networkMode: 'local',         // 'local', 'host', 'client'
-  peerMap: {},                  // playerName -> peerId
+  peerMap: Object.create(null),                  // playerName -> peerId
   playMode: 'digital',          // 'digital' or 'physical'
   pickCount: 3,                 // how many prompts the ranker picks from
   guessOptionCount: 4,          // how many options each guesser sees (1 correct + N-1 decoys)
@@ -38,26 +38,27 @@ let state = {
   currentPrompt: '',
   currentPromptCreator: null,
   currentRanking: [],
-  decoyPrompts: [],
-  guesses: {},
-  scores: {},
-  roundScores: {},
+  guesses: Object.create(null),
+  scores: Object.create(null),
+  roundScores: Object.create(null),
   usedPrompts: [],
   promptPool: [],
   submitPlayerIndex: 0,
   playerSubmittedThisRound: [],
-  streaks: {},
-  guessTimestamps: {},
+  streaks: Object.create(null),
+  guessTimestamps: Object.create(null),
   usedCustomPrompts: [],
-  promptVotes: {},
+  promptVotes: Object.create(null),
   currentGuessOptions: [],      // authoritative options for this turn (host)
-  _decoyForPrompt: null,        // prompt the current decoys were built for
-  _turnId: 0,                   // increments each turn; stale timers check it
+  _gameId: null,
+  _phase: 'idle',               // idle -> ready -> pick -> rank/sort -> guess -> result
+  _turnId: 0,
+  _seenGames: new Set(),        // client: reject replayed game-start messages
+  _guessOverlayTimer: null,
   _pickDone: false,             // once-guards, reset per turn
   _rankingDone: false,
   _resultsDone: false,
   _advanceDone: false,
-  _gameOverDone: false,
   _finalShown: false,
   _guessExpiryTimer: null,      // host authoritative guess-expiry timeout
   _guessDeadline: 0,
@@ -538,13 +539,23 @@ function buildPoolAndStart() {
   state.currentRound = 1;
   state.currentTurnInRound = 0;
   state.rankerIndex = 0;
-  state.scores = {};
-  state.streaks = {};
+  state.scores = Object.create(null);
+  state.streaks = Object.create(null);
   state.usedCustomPrompts = [];
-  state.promptVotes = {};
-  state._gameOverDone = false;
+  state.promptVotes = Object.create(null);
   state._finalShown = false;
   state.players.forEach(p => { state.scores[p] = 0; state.streaks[p] = 0; });
+
+  if (state.networkMode === 'host') {
+    state._gameId = Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
+    state._turnId = 0;
+    state._phase = 'ready';
+    Network.broadcast(turnMessage({
+      type: 'game-start',
+      players: state.players,
+      config: { totalRounds: state.totalRounds, timerSeconds: state.timerSeconds },
+    }));
+  }
 
   SFX.roundStart(); haptic(30);
   startTurn();
@@ -629,17 +640,7 @@ $('#submitted-prompts').addEventListener('click', e => {
 });
 
 $('#submit-done-btn').addEventListener('click', () => {
-  // Client mode - send prompts to host
-  if (state.networkMode === 'client') {
-    Network.sendToHost({
-      type: 'submitted-prompts',
-      playerName: Network.myName,
-      prompts: state.playerSubmittedThisRound,
-    });
-    showWaitScreen('Prompts submitted!', 'Waiting for everyone to submit...', '');
-    return;
-  }
-
+  if (state.networkMode !== 'local') return;
   state.submitPlayerIndex++;
   if (state.submitPlayerIndex < state.players.length) {
     showSubmitScreen();
@@ -682,7 +683,36 @@ function totalTurns() {
   return state.totalRounds * state.players.length;
 }
 
+// Every remote turn message carries the host's current game, turn and phase.
+function turnMessage(msg) {
+  return { ...msg, gameId: state._gameId, turnId: state._turnId, phase: state._phase };
+}
+
+function matchesTurn(msg, phase) {
+  return state.networkMode !== 'local' && state._gameId !== null && msg.gameId === state._gameId &&
+    msg.turnId === state._turnId && msg.phase === phase && state._phase === phase;
+}
+
+function clearGuessOverlay() {
+  clearTimeout(state._guessOverlayTimer);
+  state._guessOverlayTimer = null;
+  $('#guess-overlay').classList.remove('visible');
+}
+
+function resetNetworkGame() {
+  clearGuessOverlay();
+  clearTimeout(state._guessExpiryTimer);
+  state._guessExpiryTimer = null;
+  state._guessDeadline = 0;
+  state._gameId = null;
+  state._phase = 'idle';
+  state._seenGames.clear();
+}
+
 function startTurn() {
+  clearGuessOverlay();
+  state._guessDeadline = 0;
+  state._phase = 'pick';
   state.currentTurnInRound++;
   state._turnId++;
   state._pickDone = false;
@@ -690,6 +720,11 @@ function startTurn() {
   state._resultsDone = false;
   state._advanceDone = false;
   state.currentGuessOptions = [];
+  state.currentRanking = [];
+  state.guesses = Object.create(null);
+  state.guessTimestamps = Object.create(null);
+  state.roundScores = Object.create(null);
+  state.players.forEach(p => state.roundScores[p] = 0);
   state._guessedPlayers = [];
   if (state._guessExpiryTimer) { clearTimeout(state._guessExpiryTimer); state._guessExpiryTimer = null; }
   const ranker = state.players[state.rankerIndex];
@@ -729,11 +764,11 @@ function networkStartPick() {
     if (peerId === 'host') {
       showWaitScreen(`${ranker} is picking a prompt...`, getRoundLabel(), '');
     } else {
-      Network.sendTo(peerId, {
+      Network.sendTo(peerId, turnMessage({
         type: 'wait',
         message: `${ranker} is picking a prompt...`,
         detail: getRoundLabel(),
-      });
+      }));
     }
   });
 
@@ -768,16 +803,17 @@ function networkStartPick() {
       $('#pick-prompt-btn').click();
     });
   } else {
-    Network.sendTo(rankerPeerId, {
+    Network.sendTo(rankerPeerId, turnMessage({
       type: 'pick-prompt',
       options: options.map(p => p.text),
       roundLabel: getRoundLabel(),
-    });
+    }));
     showWaitScreen(`${ranker} is picking a prompt...`, getRoundLabel(), '');
   }
 }
 
 $('#ready-btn').addEventListener('click', () => {
+  if (state.networkMode !== 'local') return;
   SFX.select(); haptic(30);
   showPickPrompt();
 });
@@ -830,7 +866,12 @@ function showPickPrompt() {
 }
 
 $('#pick-prompt-btn').addEventListener('click', () => {
-  if (state._pickDone) return; // once per turn
+  if (state.networkMode === 'host' && state.peerMap[state.players[state.rankerIndex]] !== 'host') return;
+  confirmPick();
+});
+
+function confirmPick() {
+  if (state._pickDone || state._phase !== 'pick') return;
   stopTimer();
 
   // Client mode - send pick to host
@@ -838,7 +879,7 @@ $('#pick-prompt-btn').addEventListener('click', () => {
     const idx = $('#pick-prompt-btn')._networkPick();
     if (idx == null) return;
     state._pickDone = true;
-    Network.sendToHost({ type: 'picked-prompt', index: idx });
+    Network.sendToHost(turnMessage({ type: 'picked-prompt', index: idx }));
     showWaitScreen('Ranking time...', '', '');
     return;
   }
@@ -860,11 +901,7 @@ $('#pick-prompt-btn').addEventListener('click', () => {
     state.usedCustomPrompts.push({ text: pickedPromptObj.text, creator: pickedPromptObj.creator });
   }
 
-  // Fresh decoys for this prompt; buildGuessOptions dedupes/tops up.
-  state.decoyPrompts = [];
-  state._decoyForPrompt = state.currentPrompt;
-  buildGuessOptions();
-
+  state._phase = state.playMode === 'physical' ? 'sort' : 'rank';
   SFX.select(); haptic(30);
 
   if (state.networkMode === 'host') {
@@ -875,29 +912,22 @@ $('#pick-prompt-btn').addEventListener('click', () => {
   } else {
     showSecretRanking();
   }
-});
+}
 
-// Authoritative guess options: correct prompt always included, decoys
-// unique, regenerated/topped-up if stale, missing or duplicated.
+// Build a single authoritative set of options when guessing starts.
 function buildGuessOptions() {
   const target = Math.max(2, state.guessOptionCount || 4);
-  if (state._decoyForPrompt !== state.currentPrompt) {
-    state.decoyPrompts = []; // stale decoys from an earlier turn/prompt
-    state._decoyForPrompt = state.currentPrompt;
-  }
   const seen = new Set([state.currentPrompt]);
   const decoys = [];
   const add = (t) => {
     if (t && !seen.has(t) && decoys.length < target - 1) { seen.add(t); decoys.push(t); }
   };
-  (state.decoyPrompts || []).forEach(add);
   shuffle(state.promptPool || []).forEach(p => add(p.text));
   if (decoys.length < target - 1 && typeof PROMPT_PACKS !== 'undefined') {
     shuffle(Object.values(PROMPT_PACKS).flat()).forEach(add);
   }
   let n = 1;
   while (decoys.length < target - 1) add(`Decoy prompt ${n++}`);
-  state.decoyPrompts = decoys;
   state.currentGuessOptions = shuffle([state.currentPrompt, ...decoys]);
   return state.currentGuessOptions;
 }
@@ -906,23 +936,30 @@ function buildGuessOptions() {
 // (the host has no hostConn to sendToHost through), client guesses arrive
 // via hostHandleMessage. Validates guesser, sender peer and option.
 function recordNetworkGuess(name, prompt, peerId) {
-  if (state.networkMode !== 'host' || state._resultsDone) return false;
+  if (state.networkMode !== 'host' || state._phase !== 'guess' || state._resultsDone) return false;
+  const now = Date.now();
+  if (state._guessDeadline && now >= state._guessDeadline) return false;
   const ranker = state.players[state.rankerIndex];
   const guessers = state.players.filter(p => p !== ranker);
   if (!guessers.includes(name)) return false;
-  if (peerId != null && state.peerMap[name] !== peerId) return false;
+  if (state.peerMap[name] !== peerId) return false;
   if (!(state.currentGuessOptions || []).includes(prompt)) return false;
-  if (state.guesses[name]) return false; // one guess per guesser per turn
+  if (Object.hasOwn(state.guesses, name)) return false; // one guess per guesser per turn
   state.guesses[name] = prompt;
   state.guessTimestamps[name] = state._guessDeadline
-    ? Math.max(0, Math.round((state._guessDeadline - Date.now()) / 1000))
-    : timerRemaining;
-  const guessedPlayers = guessers.filter(g => state.guesses[g]);
+    ? Math.min(state.timerSeconds, Math.max(0, Math.round((state._guessDeadline - now) / 1000)))
+    : 0;
+  const guessedPlayers = guessers.filter(g => Object.hasOwn(state.guesses, g));
   state._guessedPlayers = guessedPlayers;
   const allGuessed = guessedPlayers.length === guessers.length;
-  Network.broadcast({ type: 'guess-update', guessedPlayers, allGuessed });
+  Network.broadcast(turnMessage({ type: 'guess-update', guessedPlayers, allGuessed }));
   updateWaitProgress(guessedPlayers);
-  if (allGuessed) setTimeout(() => networkShowResults(), 500);
+  if (allGuessed) {
+    const turn = turnMessage({});
+    setTimeout(() => {
+      if (matchesTurn(turn, 'guess')) finishRound();
+    }, 500);
+  }
   return true;
 }
 
@@ -942,7 +979,7 @@ function networkAfterPick() {
     if (peerId === 'host') {
       showWaitScreen(waitMsg.message, '', '');
     } else {
-      Network.sendTo(peerId, waitMsg);
+      Network.sendTo(peerId, turnMessage(waitMsg));
     }
   });
 
@@ -952,25 +989,25 @@ function networkAfterPick() {
     if (rankerPeerId === 'host') {
       showSortScreen();
     } else {
-      Network.sendTo(rankerPeerId, {
+      Network.sendTo(rankerPeerId, turnMessage({
         type: 'sort-cards',
         prompt: state.currentPrompt,
         roundLabel: getRoundLabel(),
         timerSeconds: state.timerSeconds,
-      });
+      }));
     }
   } else {
     // Send secret ranking screen to ranker
     if (rankerPeerId === 'host') {
       showSecretRanking();
     } else {
-      Network.sendTo(rankerPeerId, {
+      Network.sendTo(rankerPeerId, turnMessage({
         type: 'secret-ranking',
         prompt: state.currentPrompt,
         players: others,
         roundLabel: getRoundLabel(),
         timerSeconds: state.timerSeconds,
-      });
+      }));
     }
   }
 }
@@ -996,26 +1033,7 @@ function showSortScreen() {
   );
 }
 
-$('#sort-done-btn').addEventListener('click', () => {
-  if (state._rankingDone) return; // once per turn
-  state._rankingDone = true;
-  stopTimer();
-
-  // Client mode - tell host sorting is done
-  if (state.networkMode === 'client') {
-    Network.sendToHost({ type: 'sort-done' });
-    SFX.select(); haptic(30);
-    showWaitScreen('Cards sorted!', 'Waiting for guesses...', '');
-    return;
-  }
-
-  state.guesses = {};
-  state.guessTimestamps = {};
-  state.roundScores = {};
-  state.players.forEach(p => state.roundScores[p] = 0);
-  SFX.select(); haptic(30);
-  showGuessScreen();
-});
+$('#sort-done-btn').addEventListener('click', () => finishRanking('sort'));
 
 function showSecretRanking() {
   const ranker = state.players[state.rankerIndex];
@@ -1171,28 +1189,38 @@ function onSortStart(e) {
 // ============================================================
 //  CONFIRM RANKING → GUESSING PHASE
 // ============================================================
-$('#confirm-ranking-btn').addEventListener('click', () => {
-  if (state._rankingDone) return; // once per turn
+$('#confirm-ranking-btn').addEventListener('click', () => finishRanking('rank'));
+
+function finishRanking(phase, peerId = 'host', ranking = state.currentRanking) {
+  if (state._rankingDone) return;
+  if (state._phase !== phase) return;
+  if (state.networkMode === 'host') {
+    const ranker = state.players[state.rankerIndex];
+    if (state.peerMap[ranker] !== peerId) return;
+    if (phase === 'rank') {
+      const others = state.players.filter(p => p !== ranker);
+      if (!Array.isArray(ranking) || ranking.length !== others.length ||
+          new Set(ranking).size !== others.length || !ranking.every(p => others.includes(p))) return;
+      state.currentRanking = [...ranking];
+    }
+  }
   state._rankingDone = true;
   stopTimer();
+  SFX.select(); haptic(30);
 
-  // Client mode - send ranking to host
   if (state.networkMode === 'client') {
-    Network.sendToHost({ type: 'confirmed-ranking', ranking: state.currentRanking });
-    SFX.select(); haptic(30);
+    Network.sendToHost(turnMessage(phase === 'sort'
+      ? { type: 'sort-done' }
+      : { type: 'confirmed-ranking', ranking: state.currentRanking }));
     showWaitScreen('Ranking submitted!', 'Waiting for guesses...', '');
     return;
   }
 
-  state.guesses = {};
-  state.guessTimestamps = {};
-  state.roundScores = {};
-  state.players.forEach(p => state.roundScores[p] = 0);
-  SFX.select(); haptic(30);
   showGuessScreen();
-});
+}
 
 function showGuessScreen() {
+  state._phase = 'guess';
   const ranker = state.players[state.rankerIndex];
   const guessers = state.players.filter(p => p !== ranker);
   const isPhysical = state.playMode === 'physical';
@@ -1324,12 +1352,28 @@ function networkShowGuessScreen(ranker, guessers) {
   const options = buildGuessOptions(); // authoritative on the host
   const ranking = state.currentRanking;
   state._guessedPlayers = [];
+  clearTimeout(state._guessExpiryTimer);
+  state._guessExpiryTimer = null;
+  state._guessDeadline = state.timerSeconds > 0 ? Date.now() + state.timerSeconds * 1000 : 0;
+  const turn = turnMessage({});
+  if (state._guessDeadline) {
+    state._guessExpiryTimer = setTimeout(() => {
+      if (!matchesTurn(turn, 'guess')) return;
+      state._guessExpiryTimer = null;
+      guessers.forEach(g => {
+        if (!Object.hasOwn(state.guesses, g)) {
+          state.guesses[g] = options[Math.floor(Math.random() * options.length)];
+        }
+      });
+      finishRound();
+    }, state.timerSeconds * 1000);
+  }
 
   // Send guess screen to each guesser (host-guesser renders locally and
   // records via recordNetworkGuess - it has no hostConn to send through).
   guessers.forEach(name => {
     const peerId = state.peerMap[name];
-    const guessMsg = {
+    const guessMsg = turnMessage({
       type: 'guess',
       options,
       ranking: ranking.length > 0 ? ranking : null,
@@ -1337,31 +1381,13 @@ function networkShowGuessScreen(ranker, guessers) {
       guessers,
       ranker,
       timerSeconds: state.timerSeconds,
-    };
+    });
     if (peerId === 'host') {
       clientShowGuessScreen(guessMsg);
     } else {
       Network.sendTo(peerId, guessMsg);
     }
   });
-
-  // Host authoritative expiry, independent of any visible UI timer
-  // (showScreen stops those). Fills missing guesses and shows results.
-  if (state._guessExpiryTimer) clearTimeout(state._guessExpiryTimer);
-  state._guessDeadline = state.timerSeconds > 0 ? Date.now() + state.timerSeconds * 1000 : 0;
-  if (state.timerSeconds > 0) {
-    const turnId = state._turnId;
-    state._guessExpiryTimer = setTimeout(() => {
-      state._guessExpiryTimer = null;
-      if (turnId !== state._turnId || state._resultsDone) return;
-      guessers.forEach(g => {
-        if (!state.guesses[g]) {
-          state.guesses[g] = options[Math.floor(Math.random() * options.length)];
-        }
-      });
-      networkShowResults();
-    }, state.timerSeconds * 1000);
-  }
 
   // Ranker waits with progress tracker (timer is display-only here;
   // the authoritative timeout above owns expiry).
@@ -1372,13 +1398,13 @@ function networkShowGuessScreen(ranker, guessers) {
       timer: state.timerSeconds,
     });
   } else {
-    Network.sendTo(rankerPeerId, {
+    Network.sendTo(rankerPeerId, turnMessage({
       type: 'wait',
       message: 'Waiting for everyone to guess...',
       detail: getRoundLabel(),
       players: guessers,
       timer: state.timerSeconds,
-    });
+    }));
   }
 }
 
@@ -1397,8 +1423,16 @@ function updateGuessUI(guesser, rankerEnters, options) {
 //  REVEAL RESULTS
 // ============================================================
 $('#submit-guesses-btn').addEventListener('click', () => {
-  if (state._resultsDone) return; // once per turn
+  if (state.networkMode === 'local') finishRound();
+});
+
+function finishRound() {
+  if (state._resultsDone || state._phase !== 'guess' || state.networkMode === 'client') return;
   state._resultsDone = true;
+  state._phase = 'result';
+  clearTimeout(state._guessExpiryTimer);
+  state._guessExpiryTimer = null;
+  clearGuessOverlay();
   stopTimer();
   const ranker = state.players[state.rankerIndex];
   const guessers = state.players.filter(p => p !== ranker);
@@ -1435,179 +1469,128 @@ $('#submit-guesses-btn').addEventListener('click', () => {
     state.scores[creator] = (state.scores[creator] || 0) + 50;
   }
 
-  if (correctCount > 0) { SFX.correct(); haptic([50, 30, 100]); }
-  else { SFX.wrong(); haptic(200); }
-  showResults(correctCount, guessers.length);
-});
+  const rows = guessers.map(name => {
+    const right = state.guesses[name] === state.currentPrompt;
+    let label = right ? '✓' : '✗';
+    if (creator && name === creator) label = right ? '✓ + prompt bonus' : 'prompt bonus';
+    if (state.streaks[name] >= 2) label += ` (${state.streaks[name]}x streak!)`;
+    if (right && state.timerSeconds > 0 && state.guessTimestamps[name] != null) {
+      const speed = Math.round((state.guessTimestamps[name] / state.timerSeconds) * 50);
+      if (speed > 0) label += ` +${speed} speed`;
+    }
+    return { name, label, points: state.roundScores[name] || 0 };
+  });
+  const rankerPts = state.roundScores[ranker] || 0;
+  rows.push({ name: ranker, label: rankerPts > 0 ? 'ranked well!' : 'ranker', points: rankerPts });
+  const result = {
+    roundLabel: getRoundLabel(),
+    prompt: state.currentPrompt,
+    creator: state.currentPromptCreator,
+    ranker,
+    rows,
+    scores: { ...state.scores },
+    correctCount,
+    isLastTurn: state.currentRound >= state.totalRounds && state.currentTurnInRound >= state.players.length,
+  };
 
-function showResults(correctCount, totalGuessers) {
-  const ranker = state.players[state.rankerIndex];
-
-  $('#result-round-label').textContent = getRoundLabel();
-  $('#result-prompt-text').innerHTML = esc(state.currentPrompt) +
-    (state.currentPromptCreator ? `<div class="creator-bonus" style="margin-top:6px;">Written by ${esc(state.currentPromptCreator)} (+50 bonus!)</div>` : '');
-
-  const banner = $('#result-banner');
-  if (correctCount === 0) {
-    banner.className = 'result-banner wrong-banner';
-    banner.textContent = 'Nobody got it right!';
-  } else if (correctCount === totalGuessers) {
-    banner.className = 'result-banner correct-banner';
-    banner.textContent = 'Everyone got it!';
-  } else {
-    banner.className = 'result-banner correct-banner';
-    banner.textContent = `${correctCount}/${totalGuessers} guessed correctly!`;
+  if (state.networkMode === 'host') {
+    Network.broadcast(turnMessage({ type: 'result', ...result }));
+    const turn = turnMessage({});
+    setTimeout(() => {
+      if (matchesTurn(turn, 'result')) advanceTurn(turn.turnId);
+    }, 8000);
   }
+  showResults(result);
+}
+
+// Scores and labels are data, never peer-supplied HTML.
+function validScores(scores) {
+  return scores !== null && typeof scores === 'object' && !Array.isArray(scores) &&
+    Object.keys(scores).length === state.players.length &&
+    state.players.every(name => Object.hasOwn(scores, name) &&
+      Number.isSafeInteger(scores[name]) && scores[name] >= 0);
+}
+
+function validResult(msg) {
+  return typeof msg.roundLabel === 'string' && typeof msg.prompt === 'string' &&
+    (msg.creator == null || typeof msg.creator === 'string') &&
+    state.players.includes(msg.ranker) && typeof msg.isLastTurn === 'boolean' &&
+    Number.isSafeInteger(msg.correctCount) && msg.correctCount >= 0 &&
+    msg.correctCount < state.players.length && validScores(msg.scores) &&
+    Array.isArray(msg.rows) && msg.rows.length === state.players.length &&
+    new Set(msg.rows.map(r => r?.name)).size === state.players.length &&
+    msg.rows.every(r => r && state.players.includes(r.name) &&
+      typeof r.label === 'string' && Number.isSafeInteger(r.points) && r.points >= 0);
+}
+
+function showResults(result) {
+  const { roundLabel, prompt, creator, ranker, rows, correctCount, isLastTurn } = result;
+  $('#result-round-label').textContent = roundLabel;
+  const promptEl = $('#result-prompt-text');
+  promptEl.textContent = prompt;
+  if (creator) {
+    const bonus = document.createElement('div');
+    bonus.className = 'creator-bonus';
+    bonus.style.marginTop = '6px';
+    bonus.textContent = `Written by ${creator} (+50 bonus!)`;
+    promptEl.appendChild(bonus);
+  }
+  const totalGuessers = state.players.length - 1;
+  const banner = $('#result-banner');
+  banner.className = 'result-banner ' + (correctCount === 0 ? 'wrong-banner' : 'correct-banner');
+  banner.textContent = correctCount === 0 ? 'Nobody got it right!' :
+    correctCount === totalGuessers ? 'Everyone got it!' : `${correctCount}/${totalGuessers} guessed correctly!`;
 
   const roundScoresEl = $('#round-scores');
-  const guessers = state.players.filter(p => p !== ranker);
-  const creator = state.currentPromptCreator;
-  roundScoresEl.innerHTML = guessers.map(name => {
-    const guessedRight = state.guesses[name] === state.currentPrompt;
-    const isCreator = creator && name === creator;
-    const pts = state.roundScores[name] || 0;
-    const streak = state.streaks[name] || 0;
-    let label = '';
-    if (guessedRight && isCreator) label = '&#10003; + prompt bonus';
-    else if (guessedRight) label = '&#10003;';
-    else if (isCreator) label = 'prompt bonus';
-    else label = '&#10007;';
-    if (streak >= 2) label += ` (${streak}x streak!)`;
-    if (guessedRight && state.timerSeconds > 0 && state.guessTimestamps[name] != null) {
-      const sb = Math.round((state.guessTimestamps[name] / state.timerSeconds) * 50);
-      if (sb > 0) label += ` +${sb} speed`;
-    }
-    return `<div class="score-row">
-      <span class="score-name">${esc(name)} ${label}</span>
-      <span class="score-value">+${pts}</span>
-    </div>`;
-  }).join('');
-
-  const rankerPts = state.roundScores[ranker] || 0;
-  const rankerLabel = rankerPts > 0 ? `ranked well!` : 'ranker';
-  roundScoresEl.innerHTML += `<div class="score-row ranker${rankerPts > 0 ? ' scored' : ''}">
-    <span class="score-name">${esc(ranker)} <span style="font-weight:400;font-size:0.8rem;color:var(--text-dim)">${rankerLabel}</span></span>
-    <span class="score-value">${rankerPts > 0 ? '+' + rankerPts : '-'}</span>
-  </div>`;
-
+  roundScoresEl.textContent = '';
+  rows.forEach(({ name, label, points }) => {
+    const isRanker = name === ranker;
+    appendScoreRow(roundScoresEl, name, isRanker && !points ? '-' : '+' + points, label, isRanker);
+  });
   renderTotalScores('#total-scores');
 
-  const isLastTurn = state.currentRound >= state.totalRounds && state.currentTurnInRound >= state.players.length;
   const nextBtn = $('#next-round-btn');
   nextBtn.textContent = isLastTurn ? 'See Final Scores' : 'Next';
-  // Network mode auto-advances; host Next is hidden (and ignored below).
   nextBtn.style.display = state.networkMode === 'local' ? '' : 'none';
-
+  if (correctCount > 0) { SFX.correct(); haptic([50, 30, 100]); }
+  else { SFX.wrong(); haptic(200); }
   showScreen('result');
+}
+
+function appendScoreRow(el, name, score, label = '', ranker = false) {
+  const row = document.createElement('div');
+  row.className = 'score-row' + (ranker ? ' ranker' + (score !== '-' ? ' scored' : '') : '');
+  const nameEl = document.createElement('span');
+  nameEl.className = 'score-name';
+  nameEl.textContent = name;
+  if (label) {
+    const detail = document.createElement('span');
+    detail.textContent = ' ' + label;
+    if (ranker) {
+      detail.style.fontWeight = '400';
+      detail.style.fontSize = '0.8rem';
+      detail.style.color = 'var(--text-dim)';
+    }
+    nameEl.appendChild(detail);
+  }
+  const scoreEl = document.createElement('span');
+  scoreEl.className = 'score-value';
+  scoreEl.textContent = String(score);
+  row.appendChild(nameEl);
+  row.appendChild(scoreEl);
+  el.appendChild(row);
 }
 
 function renderTotalScores(selector) {
   const el = $(selector);
+  el.textContent = '';
   const sorted = [...state.players].sort((a, b) => (state.scores[b] || 0) - (state.scores[a] || 0));
-  el.innerHTML = sorted.map(name =>
-    `<div class="score-row">
-      <span class="score-name">${esc(name)}</span>
-      <span class="score-value">${state.scores[name] || 0}</span>
-    </div>`
-  ).join('');
-}
-
-function networkShowResults() {
-  if (state._resultsDone) return; // one result per turn
-  state._resultsDone = true;
-  if (state._guessExpiryTimer) { clearTimeout(state._guessExpiryTimer); state._guessExpiryTimer = null; }
-  stopTimer();
-  const ranker = state.players[state.rankerIndex];
-  const guessers = state.players.filter(p => p !== ranker);
-
-  // Calculate scores (same logic as submit-guesses handler)
-  let correctCount = 0;
-  guessers.forEach(name => {
-    if (state.guesses[name] === state.currentPrompt) {
-      state.streaks[name] = (state.streaks[name] || 0) + 1;
-      const streakBonus = (state.streaks[name] - 1) * 50;
-      let speedBonus = 0;
-      if (state.timerSeconds > 0 && state.guessTimestamps[name] != null) {
-        speedBonus = Math.round((state.guessTimestamps[name] / state.timerSeconds) * 50);
-      }
-      const pts = 100 + streakBonus + speedBonus;
-      state.roundScores[name] = pts;
-      state.scores[name] = (state.scores[name] || 0) + pts;
-      correctCount++;
-    } else {
-      state.streaks[name] = 0;
-    }
-  });
-
-  if (correctCount > 0) {
-    const rankerBonus = correctCount * 25;
-    state.roundScores[ranker] = (state.roundScores[ranker] || 0) + rankerBonus;
-    state.scores[ranker] = (state.scores[ranker] || 0) + rankerBonus;
-  }
-
-  const creator = state.currentPromptCreator;
-  if (creator && state.players.includes(creator) && creator !== ranker) {
-    state.roundScores[creator] = (state.roundScores[creator] || 0) + 50;
-    state.scores[creator] = (state.scores[creator] || 0) + 50;
-  }
-
-  const isLastTurn = state.currentRound >= state.totalRounds && state.currentTurnInRound >= state.players.length;
-
-  // Build result data
-  let bannerText, bannerClass;
-  if (correctCount === 0) {
-    bannerClass = 'result-banner wrong-banner';
-    bannerText = 'Nobody got it right!';
-  } else if (correctCount === guessers.length) {
-    bannerClass = 'result-banner correct-banner';
-    bannerText = 'Everyone got it!';
-  } else {
-    bannerClass = 'result-banner correct-banner';
-    bannerText = `${correctCount}/${guessers.length} guessed correctly!`;
-  }
-
-  const promptHtml = esc(state.currentPrompt) +
-    (state.currentPromptCreator ? `<div class="creator-bonus" style="margin-top:6px;">Written by ${esc(state.currentPromptCreator)} (+50 bonus!)</div>` : '');
-
-  const roundScoresHtml = guessers.map(name => {
-    const guessedRight = state.guesses[name] === state.currentPrompt;
-    const pts = state.roundScores[name] || 0;
-    let label = guessedRight ? '&#10003;' : '&#10007;';
-    return `<div class="score-row">
-      <span class="score-name">${esc(name)} ${label}</span>
-      <span class="score-value">+${pts}</span>
-    </div>`;
-  }).join('') + `<div class="score-row ranker">
-    <span class="score-name">${esc(ranker)} <span style="font-weight:400;font-size:0.8rem;color:var(--text-dim)">${state.roundScores[ranker] > 0 ? 'ranked well!' : 'ranker'}</span></span>
-    <span class="score-value">${state.roundScores[ranker] > 0 ? '+' + state.roundScores[ranker] : '-'}</span>
-  </div>`;
-
-  const resultMsg = {
-    type: 'result',
-    roundLabel: getRoundLabel(),
-    promptHtml,
-    bannerClass,
-    bannerText,
-    roundScoresHtml,
-    scores: { ...state.scores },
-    correctCount,
-    isLastTurn,
-  };
-
-  // Send to all clients
-  Network.broadcast(resultMsg);
-
-  // Show on host too
-  showResults(correctCount, guessers.length);
-
-  // Auto-advance after 8 seconds (owns turn progression in network mode)
-  const turnId = state._turnId;
-  setTimeout(() => advanceTurn(turnId), 8000);
+  sorted.forEach(name => appendScoreRow(el, name, state.scores[name] || 0));
 }
 
 // Once-guarded turn advance, shared by local Next and network auto-advance.
 function advanceTurn(turnId) {
-  if (turnId !== state._turnId || state._advanceDone) return;
+  if (turnId !== state._turnId || state._advanceDone || state._phase !== 'result') return;
   state._advanceDone = true;
   const isLastTurn = state.currentRound >= state.totalRounds && state.currentTurnInRound >= state.players.length;
   if (isLastTurn) {
@@ -1624,21 +1607,9 @@ function advanceTurn(turnId) {
 }
 
 function networkShowGameOver() {
-  if (state._gameOverDone) return; // gameover once
-  state._gameOverDone = true;
-  // Skip vote for network mode MVP
-  const sorted = [...state.players].sort((a, b) => (state.scores[b] || 0) - (state.scores[a] || 0));
-  const topScore = state.scores[sorted[0]] || 0;
-  const winners = sorted.filter(p => (state.scores[p] || 0) === topScore);
-  const winnerText = winners.length === 1 ? `${winners[0]} wins!` : `It's a tie! ${winners.join(' & ')}`;
-
-  Network.broadcast({
-    type: 'gameover',
-    winnerText,
-    scores: { ...state.scores },
-    bestPromptHtml: '',
-  });
-
+  if (state._phase !== 'result') return;
+  state._phase = 'gameover';
+  Network.broadcast(turnMessage({ type: 'gameover', scores: { ...state.scores } }));
   showFinalGameOver(null);
 }
 
@@ -1683,6 +1654,7 @@ function showFinalGameOver(bestPrompt) {
   }
 
   renderTotalScores('#final-scores');
+  $('#play-again-btn').style.display = state.networkMode === 'client' ? 'none' : '';
   SFX.victory(); haptic([50, 50, 50, 50]);
   showScreen('gameover');
   launchConfetti();
@@ -1692,7 +1664,7 @@ function showFinalGameOver(bestPrompt) {
 //  BEST PROMPT VOTE
 // ============================================================
 function showVoteScreen() {
-  state.promptVotes = {};
+  state.promptVotes = Object.create(null);
 
   const tabsEl = $('#voter-tabs');
   tabsEl.innerHTML = state.players.map((name, i) =>
@@ -1757,6 +1729,7 @@ function updateVoteUI(voter) {
 }
 
 $('#submit-votes-btn').addEventListener('click', () => {
+  if (state.networkMode !== 'local') return;
   const tally = {};
   state.usedCustomPrompts.forEach((_, i) => tally[i] = 0);
   Object.values(state.promptVotes).forEach(idx => {
@@ -1800,15 +1773,16 @@ $('#share-results-btn').addEventListener('click', () => {
 });
 
 $('#play-again-btn').addEventListener('click', () => {
+  if (state.networkMode === 'client' || (state.networkMode === 'host' && state._phase !== 'gameover')) return;
   state.currentRound = 1;
   state.currentTurnInRound = 0;
   state.rankerIndex = 0;
   state.usedPrompts = [];
   state.currentPromptCreator = null;
-  state.scores = {};
-  state.streaks = {};
+  state.scores = Object.create(null);
+  state.streaks = Object.create(null);
   state.usedCustomPrompts = [];
-  state.promptVotes = {};
+  state.promptVotes = Object.create(null);
   state.players.forEach(p => { state.scores[p] = 0; state.streaks[p] = 0; });
 
   if (state.activeCategories.includes('custom')) {
@@ -1822,9 +1796,10 @@ $('#play-again-btn').addEventListener('click', () => {
 
 $('#new-game-btn').addEventListener('click', () => {
   if (state.networkMode !== 'local') {
+    resetNetworkGame();
     Network.destroy();
     state.networkMode = 'local';
-    state.peerMap = {};
+    state.peerMap = Object.create(null);
     // Reset lobby UI
     $('#lobby-menu').style.display = '';
     $('#lobby-room-info').style.display = 'none';
@@ -2077,6 +2052,7 @@ $('#host-game-btn').addEventListener('click', async () => {
 
   try {
     const code = await Network.createRoom(name);
+    resetNetworkGame();
     state.networkMode = 'host';
 
     $('#lobby-menu').style.display = 'none';
@@ -2107,7 +2083,8 @@ $('#host-game-btn').addEventListener('click', async () => {
     renderLobbyPlayers();
   } catch (err) {
     console.error('[Host]', err);
-    $('#lobby-name-error').textContent = 'Could not create room - PeerJS server may be down, try again';
+    $('#lobby-name-error').textContent = /^(That name is reserved|Enter a name of)/.test(err.message)
+      ? err.message : 'Could not create room - PeerJS server may be down, try again';
     $('#lobby-name-error').style.display = 'block';
     $('#host-game-btn').disabled = false;
     $('#host-game-btn').textContent = 'Host Game';
@@ -2137,6 +2114,7 @@ $('#join-game-btn').addEventListener('click', async () => {
   try {
     Network.on('message', clientHandleMessage); // before join: ack/lobby-update
     const ack = await Network.joinRoom(code, name);
+    resetNetworkGame();
     state.networkMode = 'client';
 
     $('#lobby-menu').style.display = 'none';
@@ -2149,7 +2127,7 @@ $('#join-game-btn').addEventListener('click', async () => {
     $('#lobby-status').textContent = 'Connected! Waiting for host...';
   } catch (err) {
     console.error('[Join]', err);
-    const msg = err.message?.includes('Name already taken')
+    const msg = /^(Name already taken|That name is reserved|Enter a name of)/.test(err.message)
       ? err.message
       : err.message?.includes('timed out')
       ? 'Connection timed out - is the host still in the lobby?'
@@ -2166,12 +2144,12 @@ $('#room-code-input').addEventListener('input', () => {
 });
 
 $('#lobby-start-btn').addEventListener('click', () => {
-  if (!Network.isHost) return;
+  if (!Network.isHost || state._phase !== 'idle') return;
   const players = Network.getPlayerList();
   if (players.length < 3) return;
 
   state.players = players.map(p => p.name);
-  state.peerMap = {};
+  state.peerMap = Object.create(null);
   players.forEach(p => { state.peerMap[p.name] = p.peerId; });
 
   // Use default settings for online mode
@@ -2180,16 +2158,6 @@ $('#lobby-start-btn').addEventListener('click', () => {
   state.timerSeconds = 120;
   state.playMode = 'digital';
 
-  Network.broadcast({
-    type: 'game-start',
-    players: state.players,
-    config: {
-      totalRounds: state.totalRounds,
-      timerSeconds: state.timerSeconds,
-    }
-  });
-
-  SFX.roundStart(); haptic(30);
   buildPoolAndStart();
 });
 
@@ -2251,6 +2219,7 @@ $('#direct-join-btn').addEventListener('click', async () => {
   try {
     Network.on('message', clientHandleMessage); // before join: ack/lobby-update
     const ack = await Network.joinRoom(state._joinRoomCode, name);
+    resetNetworkGame();
     state.networkMode = 'client';
 
     $('#lobby-join-direct').style.display = 'none';
@@ -2263,7 +2232,7 @@ $('#direct-join-btn').addEventListener('click', async () => {
     $('#lobby-status').textContent = 'Connected! Waiting for host...';
   } catch (err) {
     console.error('[Direct join]', err);
-    const msg = err.message?.includes('Name already taken')
+    const msg = /^(Name already taken|That name is reserved|Enter a name of)/.test(err.message)
       ? err.message
       : err.message?.includes('timed out')
       ? 'Connection timed out - is the host still in the lobby?'
@@ -2287,52 +2256,25 @@ $('#direct-name-input').addEventListener('keydown', (e) => {
 //  HOST MESSAGE HANDLER
 // ============================================================
 function hostHandleMessage(peerId, msg) {
+  if (state.networkMode !== 'host' || !msg || typeof msg !== 'object') return;
+  const rankerPeer = state.peerMap[state.players[state.rankerIndex]];
   switch (msg.type) {
-    case 'submitted-prompts': {
-      const playerName = msg.playerName;
-      msg.prompts.forEach(text => {
-        if (!state.customPrompts.some(p => p.text === text)) {
-          state.customPrompts.push({ text, creator: playerName });
-        }
-      });
-      state._networkSubmitted = state._networkSubmitted || {};
-      state._networkSubmitted[playerName] = true;
-      // Check if all players submitted
-      if (state.players.every(p => state._networkSubmitted[p])) {
-        buildPoolAndStart();
-      }
-      break;
-    }
-
     case 'picked-prompt': {
-      const idx = msg.index;
-      if (state.peerMap[state.players[state.rankerIndex]] !== peerId) break;
-      if (state._pickOptions && state._pickOptions[idx]) {
-        pickedPromptObj = state._pickOptions[idx];
-        $('#pick-prompt-btn').click();
-      }
+      if (!matchesTurn(msg, 'pick') || state._pickDone || rankerPeer !== peerId) break;
+      if (!Number.isInteger(msg.index) || msg.index < 0 || msg.index >= state._pickOptions.length) break;
+      pickedPromptObj = state._pickOptions[msg.index];
+      confirmPick();
       break;
     }
-
-    case 'confirmed-ranking': {
-      if (state.peerMap[state.players[state.rankerIndex]] !== peerId) break;
-      if (!Array.isArray(msg.ranking)) break;
-      state.currentRanking = msg.ranking;
-      $('#confirm-ranking-btn').click();
+    case 'confirmed-ranking':
+      if (matchesTurn(msg, 'rank') && Array.isArray(msg.ranking)) finishRanking('rank', peerId, msg.ranking);
       break;
-    }
-
-    case 'sort-done': {
-      if (state.peerMap[state.players[state.rankerIndex]] !== peerId) break;
-      $('#sort-done-btn').click();
+    case 'sort-done':
+      if (matchesTurn(msg, 'sort')) finishRanking('sort', peerId);
       break;
-    }
-
-    case 'guessed': {
-      // Validates guesser, sender peer and that the prompt is an option.
-      recordNetworkGuess(msg.playerName, msg.prompt, peerId);
+    case 'guessed':
+      if (matchesTurn(msg, 'guess')) recordNetworkGuess(msg.playerName, msg.prompt, peerId);
       break;
-    }
 
     case 'emoji-reaction': {
       Network.broadcast({ type: 'emoji-burst', emoji: msg.emoji, sender: msg.sender });
@@ -2346,24 +2288,40 @@ function hostHandleMessage(peerId, msg) {
       break;
     }
 
-    case 'voted': {
-      state.promptVotes[msg.playerName] = msg.index;
-      const tab = document.querySelector(`#voter-tabs [data-index="${state.players.indexOf(msg.playerName)}"]`);
-      if (tab) tab.classList.add('guessed');
-      const allVoted = state.players.every(p => state.promptVotes[p] != null);
-      $('#submit-votes-btn').disabled = !allVoted;
-      break;
-    }
+    // Remote custom prompt submission and voting are not supported.
   }
 }
 
 // ============================================================
 //  CLIENT MESSAGE HANDLER
 // ============================================================
+function acceptClientPhase(msg, phase) {
+  if (msg.gameId !== state._gameId || state._gameId === null || msg.phase !== phase) return false;
+  const previous = state._phase;
+  if (phase === 'pick') {
+    if (msg.turnId !== state._turnId + 1 || !['ready', 'result'].includes(previous)) return false;
+    state._turnId = msg.turnId;
+    state._pickDone = state._rankingDone = state._resultsDone = false;
+    state._guessedPlayers = [];
+  } else {
+    if (msg.turnId !== state._turnId) return false;
+    const allowedFrom = { rank: ['pick'], sort: ['pick'], guess: ['rank', 'sort'],
+      result: ['guess'], gameover: ['result'] };
+    if (!allowedFrom[phase]?.includes(previous)) return false;
+  }
+  clearGuessOverlay();
+  state._phase = phase;
+  return true;
+}
+
 function clientHandleMessage(from, msg) {
+  if (from !== 'host' || !msg || typeof msg !== 'object') return;
+  // Lobby acknowledgements arrive before joinRoom() resolves.
+  if (state.networkMode !== 'client' && !['joined', 'lobby-update'].includes(msg.type)) return;
   switch (msg.type) {
     case 'error': {
       // Rejected by host (e.g. duplicate name) — reset to join form
+      resetNetworkGame();
       Network.destroy();
       state.networkMode = 'local';
       $('#lobby-room-info').style.display = 'none';
@@ -2396,25 +2354,31 @@ function clientHandleMessage(from, msg) {
     }
 
     case 'game-start': {
+      if (!['idle', 'gameover'].includes(state._phase) ||
+          typeof msg.gameId !== 'string' || !msg.gameId || state._seenGames.has(msg.gameId) ||
+          msg.turnId !== 0 || msg.phase !== 'ready' || !Array.isArray(msg.players) ||
+          msg.players.length < 3 || new Set(msg.players).size !== msg.players.length ||
+          !msg.players.every(p => typeof p === 'string') || !msg.players.includes(Network.myName) ||
+          !Number.isSafeInteger(msg.config?.timerSeconds) || msg.config.timerSeconds < 0 ||
+          !Number.isSafeInteger(msg.config.totalRounds) || msg.config.totalRounds < 1) break;
+      state._seenGames.add(msg.gameId);
+      state._gameId = msg.gameId;
+      state._turnId = 0;
+      state._phase = 'ready';
       state.players = msg.players;
       state.timerSeconds = msg.config.timerSeconds;
       state.totalRounds = msg.config.totalRounds;
-      state.scores = {};
-      state.streaks = {};
+      state.scores = Object.create(null);
+      state.streaks = Object.create(null);
       state.players.forEach(p => { state.scores[p] = 0; state.streaks[p] = 0; });
-      state._gameOverDone = false;
       state._finalShown = false;
       SFX.roundStart(); haptic(30);
       showWaitScreen('Game starting...', '', '');
       break;
     }
 
-    case 'submit-prompts': {
-      clientShowSubmitScreen();
-      break;
-    }
-
     case 'wait': {
+      if (!['pick', 'rank', 'sort', 'guess'].includes(msg.phase) || !acceptClientPhase(msg, msg.phase)) break;
       showWaitScreen(msg.message, msg.detail, msg.sub, {
         players: msg.players,
         timer: msg.timer,
@@ -2423,26 +2387,31 @@ function clientHandleMessage(from, msg) {
     }
 
     case 'pick-prompt': {
+      if (!acceptClientPhase(msg, 'pick')) break;
       clientShowPickPrompt(msg);
       break;
     }
 
     case 'secret-ranking': {
+      if (!acceptClientPhase(msg, 'rank')) break;
       clientShowSecretRanking(msg);
       break;
     }
 
     case 'sort-cards': {
+      if (!acceptClientPhase(msg, 'sort')) break;
       clientShowSortScreen(msg);
       break;
     }
 
     case 'guess': {
+      if (!acceptClientPhase(msg, 'guess')) break;
       clientShowGuessScreen(msg);
       break;
     }
 
     case 'guess-update': {
+      if (!matchesTurn(msg, 'guess') || !Array.isArray(msg.guessedPlayers)) break;
       state._guessedPlayers = msg.guessedPlayers;
       // Update guess screen tabs
       $$('#guesser-tabs .guesser-tab').forEach(tab => {
@@ -2456,12 +2425,10 @@ function clientHandleMessage(from, msg) {
     }
 
     case 'result': {
-      clientShowResult(msg);
-      break;
-    }
-
-    case 'vote': {
-      clientShowVote(msg);
+      if (!validResult(msg) || !acceptClientPhase(msg, 'result')) break;
+      state._resultsDone = true;
+      state.scores = Object.assign(Object.create(null), msg.scores);
+      showResults(msg);
       break;
     }
 
@@ -2480,7 +2447,9 @@ function clientHandleMessage(from, msg) {
     }
 
     case 'gameover': {
-      clientShowGameOver(msg);
+      if (!validScores(msg.scores) || !acceptClientPhase(msg, 'gameover')) break;
+      state.scores = Object.assign(Object.create(null), msg.scores);
+      showFinalGameOver(null);
       break;
     }
   }
@@ -2489,23 +2458,7 @@ function clientHandleMessage(from, msg) {
 // ============================================================
 //  CLIENT SCREEN RENDERERS
 // ============================================================
-function clientShowSubmitScreen() {
-  state.playerSubmittedThisRound = [];
-  const input = $('#submit-prompt-input');
-  input.value = '';
-  $('#submit-player-name').textContent = Network.myName;
-  $('#submitted-prompts').innerHTML = '';
-  $('#submit-prompt-hint').textContent = 'Add at least 1 prompt';
-  const btn = $('#submit-done-btn');
-  btn.disabled = true;
-  btn.textContent = 'Submit Prompts';
-  btn._networkSubmit = true;
-  showScreen('submit');
-  input.focus();
-}
-
 function clientShowPickPrompt(msg) {
-  state._pickDone = false; // new turn for this client
   const optionsEl = $('#prompt-pick-options');
   optionsEl.innerHTML = msg.options.map((text, i) =>
     `<button class="prompt-pick-option" data-index="${i}">${esc(text)}</button>`
@@ -2538,7 +2491,6 @@ function clientShowPickPrompt(msg) {
 }
 
 function clientShowSecretRanking(msg) {
-  state._rankingDone = false; // new turn for this client
   const ranker = Network.myName;
   $('#secret-round-label').textContent = msg.roundLabel;
   $('#secret-ranker-name').textContent = ranker;
@@ -2558,7 +2510,6 @@ function clientShowSecretRanking(msg) {
 }
 
 function clientShowSortScreen(msg) {
-  state._rankingDone = false;
   $('#sort-round-label').textContent = msg.roundLabel;
   $('#sort-ranker-name').textContent = Network.myName;
   $('#sort-prompt-text').textContent = msg.prompt;
@@ -2606,32 +2557,27 @@ function clientShowGuessScreen(msg) {
   ).join('');
 
   let guessLocked = false;
+  const turn = turnMessage({});
   const submitGuess = (prompt) => {
-    if (guessLocked) return;
-    guessLocked = true;
-    SFX.swoosh(); haptic(30);
-
+    if (guessLocked || !matchesTurn(turn, 'guess') || !msg.options.includes(prompt)) return;
     if (state.networkMode === 'host') {
-      // Host-guesser: record directly, there is no hostConn to send through.
-      recordNetworkGuess(Network.myName, prompt, 'host');
+      if (!recordNetworkGuess(Network.myName, prompt, 'host')) return;
     } else {
-      Network.sendToHost({
-        type: 'guessed',
-        playerName: Network.myName,
-        prompt,
-      });
+      Network.sendToHost(turnMessage({ type: 'guessed', playerName: Network.myName, prompt }));
     }
+    guessLocked = true;
+    stopTimer();
+    SFX.swoosh(); haptic(30);
 
     const overlay = document.getElementById('guess-overlay');
     overlay.querySelector('.overlay-name').textContent = Network.myName;
     overlay.querySelector('.overlay-text').textContent = 'Guess locked in!';
     overlay.classList.add('visible');
 
-    const turnId = state._turnId;
-    setTimeout(() => {
+    state._guessOverlayTimer = setTimeout(() => {
+      if (!matchesTurn(turn, 'guess') || state._resultsDone) return;
+      state._guessOverlayTimer = null;
       overlay.classList.remove('visible');
-      // Last guess may already have triggered results; never overwrite them.
-      if (turnId !== state._turnId || state._resultsDone) return;
       showWaitScreen('Guess locked in!', 'Waiting for everyone to guess...', '', {
         players: guessers,
       });
@@ -2651,98 +2597,12 @@ function clientShowGuessScreen(msg) {
   $('#guesser-label').textContent = 'Pick your guess';
   showScreen('guess'); // before startTimer: showScreen stops the timer
 
-  // Visible guess timer; auto-guess on expiry.
+  // Display only; the host owns timeout and fills unanswered guesses.
   startTimer(
     timerSeconds,
     $('#guess-timer-fill'),
     $('#guess-timer-text'),
     $('#guess-timer'),
-    () => submitGuess(msg.options[Math.floor(Math.random() * msg.options.length)])
+    null
   );
-}
-
-function clientShowResult(msg) {
-  $('#result-round-label').textContent = msg.roundLabel;
-  $('#result-prompt-text').innerHTML = msg.promptHtml;
-
-  const banner = $('#result-banner');
-  banner.className = msg.bannerClass;
-  banner.textContent = msg.bannerText;
-
-  $('#round-scores').innerHTML = msg.roundScoresHtml;
-  renderClientTotalScores(msg.scores);
-
-  if (msg.correctCount > 0) { SFX.correct(); haptic([50, 30, 100]); }
-  else { SFX.wrong(); haptic(200); }
-
-  const nextBtn = $('#next-round-btn');
-  nextBtn.textContent = msg.isLastTurn ? 'See Final Scores' : 'Next';
-  nextBtn.style.display = 'none';
-  showScreen('result');
-}
-
-function clientShowVote(msg) {
-  const optionsEl = $('#vote-options');
-  optionsEl.innerHTML = msg.prompts.map((p, i) =>
-    `<button class="vote-option" data-index="${i}">
-      ${esc(p.text)}
-      <span class="vote-creator">by ${esc(p.creator)}</span>
-    </button>`
-  ).join('');
-
-  $('#voter-tabs').innerHTML = '';
-  $('#voter-label').textContent = 'Pick your favourite';
-
-  optionsEl.onclick = (e) => {
-    const btn = e.target.closest('.vote-option');
-    if (!btn) return;
-    $$('.vote-option').forEach(o => o.classList.remove('selected'));
-    btn.classList.add('selected');
-    SFX.tap(); haptic(15);
-
-    Network.sendToHost({
-      type: 'voted',
-      playerName: Network.myName,
-      index: +btn.dataset.index,
-    });
-
-    setTimeout(() => {
-      showWaitScreen('Vote submitted!', 'Waiting for everyone to vote...', '');
-    }, 400);
-  };
-
-  $('#submit-votes-btn').style.display = 'none';
-  showScreen('vote');
-}
-
-function clientShowGameOver(msg) {
-  if (state._gameOverDone) return;
-  state._gameOverDone = true;
-  $('#winner-text').textContent = msg.winnerText;
-
-  const bpEl = $('#best-prompt-result');
-  if (msg.bestPromptHtml) {
-    bpEl.innerHTML = msg.bestPromptHtml;
-  } else {
-    bpEl.innerHTML = '';
-  }
-
-  renderClientTotalScores(msg.scores);
-  SFX.victory(); haptic([50, 50, 50, 50]);
-  showScreen('gameover');
-  launchConfetti();
-}
-
-function renderClientTotalScores(scores) {
-  const sorted = Object.entries(scores).sort((a, b) => b[1] - a[1]);
-  const html = sorted.map(([name, score]) =>
-    `<div class="score-row">
-      <span class="score-name">${esc(name)}</span>
-      <span class="score-value">${score}</span>
-    </div>`
-  ).join('');
-  const el = $('#final-scores');
-  if (el) el.innerHTML = html;
-  const el2 = $('#total-scores');
-  if (el2) el2.innerHTML = html;
 }
