@@ -31,11 +31,15 @@ const Network = (() => {
     return Array.from({length: 4}, () => c[Math.floor(Math.random() * c.length)]).join('');
   }
 
+  const RESERVED_NAMES = new Set(['__proto__', 'constructor', 'prototype', 'toString', 'valueOf', 'hasOwnProperty']);
+  function isReservedName(name) { return RESERVED_NAMES.has(String(name || '').trim()); }
+
   function on(event, fn) { handlers[event] = fn; }
   function emit(event, ...args) { if (handlers[event]) handlers[event](...args); }
 
   function createRoom(name) {
     return new Promise((resolve, reject) => {
+      if (isReservedName(name)) return reject(new Error('That name is reserved - pick a different one'));
       _myName = name;
       roomCode = generateCode();
       _isHost = true;
@@ -69,6 +73,11 @@ const Network = (() => {
       log('Connection open:', playerName);
 
       // Check for duplicate names
+      if (isReservedName(playerName)) {
+        conn.send({ type: 'error', message: 'That name is reserved - pick a different one' });
+        setTimeout(() => conn.close(), 100);
+        return;
+      }
       const taken = playerName === _myName ||
         Array.from(connections.values()).some(c => c.name === playerName);
       if (taken) {
@@ -90,6 +99,7 @@ const Network = (() => {
 
   function joinRoom(code, name) {
     return new Promise((resolve, reject) => {
+      if (isReservedName(name)) return reject(new Error('That name is reserved - pick a different one'));
       _myName = name;
       roomCode = code.toUpperCase();
       _isHost = false;
