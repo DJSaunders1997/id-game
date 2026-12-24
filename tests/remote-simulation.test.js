@@ -11,8 +11,10 @@ const vm = require('vm');
 const assert = require('assert');
 
 const ROOT = path.join(__dirname, '..');
-const SCRIPTS = ['js/prompts.js', 'js/sounds.js', 'js/network.js', 'js/game.js']
-  .map(f => fs.readFileSync(path.join(ROOT, f), 'utf8'));
+const HTML = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
+const BUILD_VERSION = HTML.match(/src="js\/network\.js\?v=([^"]+)"/)?.[1];
+const SCRIPT_FILES = ['js/prompts.js', 'js/sounds.js', 'js/network.js', 'js/game.js'];
+const SCRIPTS = SCRIPT_FILES.map(f => fs.readFileSync(path.join(ROOT, f), 'utf8'));
 
 let passed = 0;
 function check(name, cond) {
@@ -183,7 +185,8 @@ function makePeerClass(hub) {
 }
 
 // ---------- player context ----------
-function makePlayer(hub) {
+function makePlayer(hub, { build = BUILD_VERSION, pageBuild = build,
+  networkBuild = build, gameBuild = build, search = '' } = {}) {
   const registry = new Map();
   const el = sel => {
     if (!registry.has(sel)) registry.set(sel, new El(sel));
@@ -205,7 +208,7 @@ function makePlayer(hub) {
       createElement: tag => new El(tag),
     },
     window: {
-      location: { search: '', origin: 'http://test', pathname: '/' },
+      location: { search, origin: 'http://test', pathname: '/' },
       history: { replaceState() {} },
       innerWidth: 800, innerHeight: 600,
     },
@@ -224,7 +227,13 @@ function makePlayer(hub) {
     clearInterval: id => clock.clear(id),
   };
   vm.createContext(sandbox);
-  for (const code of SCRIPTS) vm.runInContext(code, sandbox);
+  SCRIPTS.forEach((code, i) => {
+    const file = SCRIPT_FILES[i];
+    sandbox.document.currentScript = { src: 'http://test/' + file + (pageBuild ? '?v=' + pageBuild : '') };
+    const embedded = file === 'js/network.js' ? networkBuild : gameBuild;
+    vm.runInContext(code.replaceAll(BUILD_VERSION, embedded), sandbox);
+  });
+  sandbox.document.currentScript = null;
   vm.runInContext(
     'globalThis.__t = { Network, esc, startTimer, hostHandleMessage,' +
     ' clientHandleMessage, clientShowGuessScreen, finishRound, turnMessage,' +
@@ -330,6 +339,128 @@ async function testDuplicateName() {
   clock.reset();
 }
 
+// ---------- Regression: every remote player must have the same build ----------
+async function testVersions() {
+  console.log('build version handshake');
+  clock.reset();
+  const hub = { peers: new Map(), seq: 0 };
+  const host = makePlayer(hub);
+  const code = await hostRoom(host, 'Host');
+  check('source build and Network version agree', host.t.Network.version === BUILD_VERSION);
+
+  // Raw Peer simulates a fully cached pre-handshake client, bypassing local checks.
+  for (const version of [undefined, 'outdated-build', 3]) {
+    const stale = new (makePeerClass(hub))();
+    const messages = [];
+    stale.on('open', () => stale.connect('rankguess-' + code, { metadata: { name: 'Stale', version } })
+      .on('data', data => messages.push(data)));
+    await flush();
+    check('host rejects missing/mismatched version before adding stale peer',
+      messages[0]?.type === 'error' && /version mismatch.*refresh/i.test(messages[0].message) &&
+      host.t.Network.playerCount === 1 && !messages.some(m => m.type === 'joined'));
+  }
+  check('host sees refresh advice even if a legacy client cannot display it',
+    /refresh.*rejoin/i.test(host.el('#lobby-status').textContent));
+
+  const stale = makePlayer(hub, { build: 'outdated-build' });
+  await joinRoom(stale, 'Stale', code);
+  check('different build displays clear refresh advice and can retry',
+    /version mismatch.*refresh/i.test(stale.el('#lobby-join-error').textContent) &&
+    stale.t.state.networkMode !== 'client' && !stale.t.Network.isNetworked &&
+    stale.el('#join-game-btn').disabled === false && host.t.Network.playerCount === 1);
+
+  // Both local scripts must match each other and the version in index.html.
+  for (const options of [{ networkBuild: 'old-network' }, { gameBuild: 'old-game' },
+    { pageBuild: 'old-html' }, { pageBuild: null }]) {
+    const mixed = makePlayer(hub, options);
+    await joinRoom(mixed, 'Mixed', code);
+    check('mixed or unversioned local scripts fail before connecting',
+      /version mismatch.*refresh/i.test(mixed.el('#lobby-join-error').textContent) &&
+      !mixed.t.Network.isNetworked && host.t.Network.playerCount === 1);
+    await hostRoom(mixed, 'Mixed');
+    check('mixed or unversioned scripts cannot host',
+      /version mismatch.*refresh/i.test(mixed.el('#lobby-name-error').textContent) &&
+      !mixed.t.Network.isNetworked);
+  }
+  const oldGame = makePlayer(hub);
+  await assert.rejects(oldGame.t.Network.joinRoom(code, 'OldGame'), /version mismatch/i);
+  await assert.rejects(oldGame.t.Network.createRoom('OldGame'), /version mismatch/i);
+  check('old game.js calling versioned Network without a build is rejected', !oldGame.t.Network.isNetworked);
+
+  const same = makePlayer(hub);
+  await joinRoom(same, 'Fresh', code);
+  check('matching build still joins and receives full roster', same.t.state.networkMode === 'client' &&
+    host.t.Network.playerCount === 2 && same.el('#lobby-player-list').innerHTML.includes('Host') &&
+    same.el('#lobby-player-list').innerHTML.includes('Fresh'));
+  const direct = makePlayer(hub, { search: '?room=' + code });
+  direct.el('#direct-name-input').value = 'Direct';
+  direct.el('#direct-join-btn').click();
+  await flush();
+  check('matching build direct join works and enables host start',
+    direct.t.state.networkMode === 'client' && host.t.Network.playerCount === 3 &&
+    host.el('#lobby-start-btn').disabled === false);
+  clock.reset();
+}
+
+// Client-side gate: a legacy host may accept everyone, so the client must reject it.
+async function testVersionAcknowledgement() {
+  console.log('strict versioned acknowledgement');
+  clock.reset();
+  const hub = { peers: new Map(), seq: 0 };
+  const roster = ['OldHost', 'Fresh', 'Third'];
+  const legacyJoined = { type: 'joined', players: roster };
+  const validAck = { ...legacyJoined, version: BUILD_VERSION };
+  const gameStart = {
+    type: 'game-start', gameId: 'immediate-game', turnId: 0, phase: 'ready',
+    players: roster, config: { timerSeconds: 120, totalRounds: 2 },
+  };
+  // Deliver all packets without waiting so late data from a rejected connection is tested.
+  async function rawHost(code, packets) {
+    const peer = new (makePeerClass(hub))('rankguess-' + code);
+    peer.on('connection', conn => conn.on('open', () => packets.forEach(packet => conn.send(packet))));
+    await flush();
+  }
+  const invalidAcks = [
+    legacyJoined,
+    { ...validAck, version: 'outdated-build' },
+    { type: 'lobby-update', version: BUILD_VERSION, players: roster },
+    gameStart,
+  ];
+  for (let i = 0; i < invalidAcks.length; i++) {
+    const code = 'OLD' + String(i);
+    await rawHost(code, [invalidAcks[i], validAck, gameStart]);
+    const fresh = makePlayer(hub);
+    await joinRoom(fresh, 'Fresh', code);
+    check('legacy, wrong-version or non-ack first packet rejected before game/UI dispatch',
+      /version mismatch.*refresh/i.test(fresh.el('#lobby-join-error').textContent) &&
+      fresh.t.state.networkMode !== 'client' && !fresh.t.Network.isNetworked &&
+      fresh.t.state._gameId === null && fresh.el('#lobby-player-list').innerHTML === '' &&
+      fresh.el('#join-game-btn').disabled === false);
+  }
+  await rawHost('BADD', [{ ...validAck, players: ['OldHost'] }]);
+  const malformed = makePlayer(hub);
+  await joinRoom(malformed, 'Fresh', 'BADD');
+  check('matching version with invalid roster is not admitted',
+    malformed.t.state.networkMode !== 'client' && !malformed.t.Network.isNetworked);
+  await rawHost('DLNK', [legacyJoined]);
+  const direct = makePlayer(hub, { search: '?room=DLNK' });
+  direct.el('#direct-name-input').value = 'Fresh';
+  direct.el('#direct-join-btn').click();
+  await flush();
+  check('direct-join mismatch shows the same refresh advice',
+    /version mismatch.*refresh/i.test(direct.el('#direct-join-error').textContent) &&
+    direct.el('#direct-join-btn').disabled === false && !direct.t.Network.isNetworked);
+
+  // A host may immediately start once its last matching player joins.
+  await rawHost('GOOD', [validAck, gameStart]);
+  const accepted = makePlayer(hub);
+  await joinRoom(accepted, 'Fresh', 'GOOD');
+  check('versioned ack initialises client before immediate game-start, without resetting it afterward',
+    accepted.t.state.networkMode === 'client' && accepted.t.state._gameId === 'immediate-game' &&
+    accepted.t.state._phase === 'ready' && accepted.el('#lobby-player-list').innerHTML.includes('OldHost'));
+  clock.reset();
+}
+
 // ---------- 4. full remote game: 3 players, 2 rounds, 6 turns ----------
 async function testFullGame() {
   console.log('full remote game (3 players, 2 rounds, 6 turns)');
@@ -378,6 +509,8 @@ async function testFullGame() {
     rankerP.el('#pick-prompt-btn').click();
     await flush();
 
+    check(`turn ${turn}: ranker sees exact host-selected prompt`,
+      rankerP.el('#secret-prompt-text').textContent === hs.currentPrompt);
     // Ranker confirms ranking.
     rankerP.el('#confirm-ranking-btn').click();
     await flush();
@@ -390,11 +523,16 @@ async function testFullGame() {
       options.length === 4 && new Set(options).size === 4 && options.includes(hs.currentPrompt));
     for (const g of guessers) {
       const html = players[g].el('#guess-options').innerHTML;
-      check(`turn ${turn}: guesser ${g} sees 4 escaped options + timer`,
-        (html.match(/guess-option/g) || []).length === 4 &&
-        html.includes(host.t.esc(hs.currentPrompt)) &&
+      check(`turn ${turn}: guesser ${g} sees identical ordered host options + timer`,
+        (html.match(/guess-option/g) || []).length === options.length &&
+        options.every((option, i) => html.includes(`data-index="${i}">${host.t.esc(option)}</button>`)) &&
         !html.includes('data-prompt') &&
         players[g].el('#guess-timer').style.display === 'flex');
+      const ranking = [...players[g].el('#ranking-reveal').innerHTML.matchAll(/class="rank-name">([^<]*)</g)]
+        .map(match => match[1]);
+      check(`turn ${turn}: guesser ${g} sees exact host ranking excluding ranker`,
+        !hs.currentRanking.includes(ranker) && hs.currentRanking.length === guessers.length &&
+        JSON.stringify(ranking) === JSON.stringify(hs.currentRanking.map(host.t.esc)));
     }
 
     if (turn === 1) {
@@ -437,8 +575,9 @@ async function testFullGame() {
         !p.el('#screen-wait').classList.contains('active') &&
         !p.el('#guess-overlay').classList.contains('visible') &&
         p.t.state._phase === 'result' && p.t.state._resultsDone);
-      check(`turn ${turn}: ${name} shares host scores`,
-        JSON.stringify(p.t.state.scores) === JSON.stringify(hs.scores));
+      check(`turn ${turn}: ${name} shares host scores and revealed prompt`,
+        JSON.stringify(p.t.state.scores) === JSON.stringify(hs.scores) &&
+        p.el('#result-prompt-text').textContent === hs.currentPrompt);
     }
     await advance(7000); // auto-advance owns the next turn
   }
@@ -701,14 +840,14 @@ async function testNameKeys() {
   async function rawJoin(name) {
     const peer = new (makePeerClass(hub))();
     const messages = [];
-    peer.on('open', () => peer.connect('rankguess-' + code, { metadata: { name } })
+    peer.on('open', () => peer.connect('rankguess-' + code, { metadata: { name, version: BUILD_VERSION } })
       .on('data', data => messages.push(data)));
     await flush();
     return messages;
   }
   for (const name of [...Object.getOwnPropertyNames(Object.prototype), 'prototype']) {
     const client = makePlayer(hub);
-    await assert.rejects(client.t.Network.joinRoom(code, name), /reserved/);
+    await assert.rejects(client.t.Network.joinRoom(code, name, BUILD_VERSION), /reserved/);
     const messages = await rawJoin(name);
     check(`reserved name rejected by both client and host: ${name}`,
       messages[0]?.type === 'error' && /reserved/.test(messages[0].message));
@@ -764,6 +903,13 @@ function testWorkflows() {
   const tests = fs.readFileSync(path.join(dir, 'test.yml'), 'utf8');
   check('one production publisher, no same-origin previews', publishers.join(',') === 'pages.yml' &&
     !fs.existsSync(path.join(dir, 'preview.yml')) && !fs.existsSync(path.join(dir, 'deploy.yml')));
+  check('every local JS URL and stylesheet use the same non-empty version',
+    !!BUILD_VERSION && [...SCRIPT_FILES, 'css/style.css'].every(file =>
+      HTML.includes('"' + file + '?v=' + BUILD_VERSION + '"')));
+  check('Pages stamps both JavaScript build IDs and all HTML asset URLs with the deployed commit',
+    pages.includes('sed -i "s/rg-build-v3/${GITHUB_SHA}/g" _site/index.html _site/js/network.js _site/js/game.js') &&
+    SCRIPTS[2].includes("const VERSION = '" + BUILD_VERSION + "';") &&
+    SCRIPTS[3].includes("const GAME_VERSION = '" + BUILD_VERSION + "';"));
   check('production depends on reusable CI for same commit',
     /test:\s+uses: \.\/\.github\/workflows\/test\.yml/.test(pages) &&
     /deploy:\s+needs: test/.test(pages) && /workflow_call:/.test(tests) &&
@@ -776,6 +922,8 @@ function testWorkflows() {
   await testEscaping();
   await testTimerExpiry();
   await testDuplicateName();
+  await testVersions();
+  await testVersionAcknowledgement();
   await testFullGame();
   await testGuessExpiry();
   await testProtocol();

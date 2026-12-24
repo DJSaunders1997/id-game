@@ -1,5 +1,14 @@
 // PeerJS networking layer for multi-device play
 const Network = (() => {
+  // Pages stamps this and index.html with the same commit SHA.
+  const VERSION = 'rg-build-v3';
+  const scriptVersion = document.currentScript?.src
+    ? new URL(document.currentScript.src).searchParams.get('v') : null;
+  const VERSION_ERROR = 'Game version mismatch. Refresh the game on every device, then create a new room and rejoin.';
+  function requireVersion(gameVersion) {
+    if (gameVersion !== VERSION || scriptVersion !== VERSION) throw new Error(VERSION_ERROR);
+  }
+
   let peer = null;
   let connections = new Map(); // peerId -> {conn, name}
   let hostConn = null;
@@ -44,8 +53,9 @@ const Network = (() => {
   function on(event, fn) { handlers[event] = fn; }
   function emit(event, ...args) { if (handlers[event]) handlers[event](...args); }
 
-  function createRoom(name) {
+  function createRoom(name, gameVersion) {
     return new Promise((resolve, reject) => {
+      requireVersion(gameVersion);
       name = normalizeName(name);
       _myName = name;
       roomCode = generateCode();
@@ -73,15 +83,24 @@ const Network = (() => {
     });
   }
 
+  function rejectConnection(conn, message) {
+    conn.send({ type: 'error', message });
+    setTimeout(() => conn.close(), 100);
+  }
+
   function handleIncoming(conn) {
     log('Incoming connection from', conn.peer);
     conn.on('open', () => {
+      if (conn.metadata?.version !== VERSION) {
+        rejectConnection(conn, VERSION_ERROR);
+        emit('version-mismatch');
+        return;
+      }
       let playerName;
       try {
         playerName = normalizeName(conn.metadata?.name);
       } catch (err) {
-        conn.send({ type: 'error', message: err.message });
-        setTimeout(() => conn.close(), 100);
+        rejectConnection(conn, err.message);
         return;
       }
       log('Connection open:', playerName);
@@ -90,14 +109,13 @@ const Network = (() => {
       const taken = playerName === _myName ||
         Array.from(connections.values()).some(c => c.name === playerName);
       if (taken) {
-        conn.send({ type: 'error', message: 'Name already taken - pick a different one' });
-        setTimeout(() => conn.close(), 100);
+        rejectConnection(conn, 'Name already taken - pick a different one');
         return;
       }
 
       connections.set(conn.peer, { conn, name: playerName });
       conn.on('data', (data) => emit('message', conn.peer, data));
-      conn.send({ type: 'joined', players: getPlayerList().map(p => p.name) });
+      conn.send({ type: 'joined', version: VERSION, players: getPlayerList().map(p => p.name) });
       conn.on('close', () => {
         connections.delete(conn.peer);
         emit('player-leave', conn.peer);
@@ -106,63 +124,70 @@ const Network = (() => {
     });
   }
 
-  function joinRoom(code, name) {
+  function joinRoom(code, name, gameVersion) {
     return new Promise((resolve, reject) => {
+      requireVersion(gameVersion);
       name = normalizeName(name);
       _myName = name;
       roomCode = code.toUpperCase();
       _isHost = false;
       log('Joining room', roomCode, 'as', name);
-      peer = new Peer(undefined, peerConfig);
-      let settled = false;
+      const joiningPeer = peer = new Peer(undefined, peerConfig);
+      let joined = false;
 
       const fail = (err) => {
-        if (settled) return;
-        settled = true;
-        if (pendingJoin) { clearTimeout(pendingJoin.timer); pendingJoin = null; }
-        // Clean up so the player can retry with a different name/code.
-        try { if (peer) peer.destroy(); } catch (_) {}
+        if (joined || peer !== joiningPeer) return;
+        clearTimeout(pendingJoin?.timer);
+        pendingJoin = null;
+        // Invalidate the failed connection before destroy can dispatch close/data.
         peer = null;
         hostConn = null;
+        try { joiningPeer.destroy(); } catch (_) {}
         reject(err);
       };
-      pendingJoin = {
-        timer: setTimeout(() => fail(new Error('Connection timed out')), 10000),
-      };
+      pendingJoin = { timer: setTimeout(() => fail(new Error('Connection timed out')), 10000) };
 
-      peer.on('open', (myId) => {
+      joiningPeer.on('open', (myId) => {
+        if (peer !== joiningPeer) return;
         log('Client registered as', myId, '- connecting to host');
-        hostConn = peer.connect('rankguess-' + roomCode, {
-          metadata: { name },
+        const conn = hostConn = joiningPeer.connect('rankguess-' + roomCode, {
+          metadata: { name, version: VERSION },
           reliable: true,
         });
-        // Register the data handler before the connection opens so the
-        // host's joined/error reply can never be missed.
-        hostConn.on('data', (data) => {
-          if (!settled && data?.type === 'error') {
-            // e.g. duplicate name: reject now, don't emit to the game
-            // handler (we never joined, so there is no lobby to reset).
-            fail(new Error(data.message || 'Name already taken'));
-            return;
-          }
-          emit('message', 'host', data);
-          if (!settled && (data?.type === 'joined' || data?.type === 'lobby-update')) {
-            settled = true;
-            if (pendingJoin) { clearTimeout(pendingJoin.timer); pendingJoin = null; }
-            log('Joined room confirmed by host');
+        conn.on('data', (data) => {
+          if (hostConn !== conn) return;
+          if (!joined) {
+            if (data?.type === 'error') {
+              fail(new Error(data.message || 'Could not connect to host'));
+              return;
+            }
+            // Never treat a lobby-update or gameplay message as an acknowledgement.
+            if (data?.type !== 'joined' || data.version !== VERSION) {
+              fail(new Error(VERSION_ERROR));
+              return;
+            }
+            if (!Array.isArray(data.players) || !data.players.every(p => typeof p === 'string') ||
+                !data.players.includes(name)) {
+              fail(new Error('Invalid join response'));
+              return;
+            }
+            joined = true;
+            clearTimeout(pendingJoin?.timer);
+            pendingJoin = null;
+            log('Joined matching game version');
             resolve(data);
           }
+          emit('message', 'host', data);
         });
-        hostConn.on('open', () => { log('Connected to host, waiting for joined ack'); });
-        hostConn.on('close', () => {
-          log('Host connection closed');
-          if (!settled) fail(new Error('Connection timed out'));
+        conn.on('close', () => {
+          if (hostConn !== conn) return;
+          if (!joined) fail(new Error('Connection timed out'));
           else emit('disconnected');
         });
-        hostConn.on('error', (err) => { log('Connection error:', err); fail(err); });
+        conn.on('error', fail);
       });
 
-      peer.on('error', (err) => { log('Peer error:', err.type, err.message); fail(err); });
+      joiningPeer.on('error', fail);
     });
   }
 
@@ -205,6 +230,7 @@ const Network = (() => {
   }
 
   return {
+    get version() { return VERSION; },
     get isHost() { return _isHost; },
     get isClient() { return !_isHost && hostConn !== null; },
     get isNetworked() { return peer !== null; },
