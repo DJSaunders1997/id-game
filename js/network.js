@@ -7,6 +7,7 @@ const Network = (() => {
   let _isHost = false;
   let _myName = '';
   let handlers = {};
+  let pendingJoin = null; // {timer} while joinRoom() awaits host ack
 
   // WebRTC needs STUN to discover public IPs and TURN to relay traffic when
   // direct connections fail (e.g. phones on mobile data, strict NAT/firewalls).
@@ -78,6 +79,7 @@ const Network = (() => {
 
       connections.set(conn.peer, { conn, name: playerName });
       conn.on('data', (data) => emit('message', conn.peer, data));
+      conn.send({ type: 'joined', players: getPlayerList().map(p => p.name) });
       conn.on('close', () => {
         connections.delete(conn.peer);
         emit('player-leave', conn.peer);
@@ -93,6 +95,21 @@ const Network = (() => {
       _isHost = false;
       log('Joining room', roomCode, 'as', name);
       peer = new Peer(undefined, peerConfig);
+      let settled = false;
+
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        if (pendingJoin) { clearTimeout(pendingJoin.timer); pendingJoin = null; }
+        // Clean up so the player can retry with a different name/code.
+        try { if (peer) peer.destroy(); } catch (_) {}
+        peer = null;
+        hostConn = null;
+        reject(err);
+      };
+      pendingJoin = {
+        timer: setTimeout(() => fail(new Error('Connection timed out')), 10000),
+      };
 
       peer.on('open', (myId) => {
         log('Client registered as', myId, '- connecting to host');
@@ -100,17 +117,33 @@ const Network = (() => {
           metadata: { name },
           reliable: true,
         });
-        hostConn.on('open', () => {
-          log('Connected to host!');
-          hostConn.on('data', (data) => emit('message', 'host', data));
-          hostConn.on('close', () => { log('Host connection closed'); emit('disconnected'); });
-          resolve();
+        // Register the data handler before the connection opens so the
+        // host's joined/error reply can never be missed.
+        hostConn.on('data', (data) => {
+          if (!settled && data?.type === 'error') {
+            // e.g. duplicate name: reject now, don't emit to the game
+            // handler (we never joined, so there is no lobby to reset).
+            fail(new Error(data.message || 'Name already taken'));
+            return;
+          }
+          emit('message', 'host', data);
+          if (!settled && (data?.type === 'joined' || data?.type === 'lobby-update')) {
+            settled = true;
+            if (pendingJoin) { clearTimeout(pendingJoin.timer); pendingJoin = null; }
+            log('Joined room confirmed by host');
+            resolve(data);
+          }
         });
-        hostConn.on('error', (err) => { log('Connection error:', err); reject(err); });
-        setTimeout(() => reject(new Error('Connection timed out')), 10000);
+        hostConn.on('open', () => { log('Connected to host, waiting for joined ack'); });
+        hostConn.on('close', () => {
+          log('Host connection closed');
+          if (!settled) fail(new Error('Connection timed out'));
+          else emit('disconnected');
+        });
+        hostConn.on('error', (err) => { log('Connection error:', err); fail(err); });
       });
 
-      peer.on('error', (err) => { log('Peer error:', err.type, err.message); reject(err); });
+      peer.on('error', (err) => { log('Peer error:', err.type, err.message); fail(err); });
     });
   }
 
@@ -142,6 +175,7 @@ const Network = (() => {
   }
 
   function destroy() {
+    if (pendingJoin) { clearTimeout(pendingJoin.timer); pendingJoin = null; }
     if (peer) peer.destroy();
     peer = null;
     connections.clear();
