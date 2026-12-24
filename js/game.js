@@ -2030,7 +2030,11 @@ function renderLobbyPlayers() {
 
   if (Network.isHost) {
     const btn = $('#lobby-start-btn');
-    if (players.length >= 3) {
+    if (!Network.hostReady) {
+      btn.disabled = true;
+      btn.textContent = 'Host disconnected';
+      $('#lobby-status').textContent = 'Host is not registered with PeerJS. Keep this tab open or create a new room.';
+    } else if (players.length >= 3) {
       btn.disabled = false;
       btn.textContent = 'Start Game';
     } else {
@@ -2090,6 +2094,10 @@ $('#host-game-btn').addEventListener('click', async () => {
       Network.broadcast({ type: 'lobby-update', players: Network.getPlayerList().map(p => p.name) });
     });
 
+    Network.on('host-status', err => {
+      renderLobbyPlayers();
+      if (err) $('#lobby-status').textContent = connectionErrorMessage(err);
+    });
     Network.on('version-mismatch', () => {
       $('#lobby-status').textContent = 'Game version mismatch. Refresh all devices, then create a new room and rejoin.';
     });
@@ -2098,8 +2106,7 @@ $('#host-game-btn').addEventListener('click', async () => {
     renderLobbyPlayers();
   } catch (err) {
     console.error('[Host]', err);
-    $('#lobby-name-error').textContent = /^(Game version mismatch|That name is reserved|Enter a name of)/.test(err.message)
-      ? err.message : 'Could not create room - PeerJS server may be down, try again';
+    $('#lobby-name-error').textContent = connectionErrorMessage(err);
     $('#lobby-name-error').style.display = 'block';
     $('#host-game-btn').disabled = false;
     $('#host-game-btn').textContent = 'Host Game';
@@ -2112,30 +2119,26 @@ async function joinRemoteRoom(code, name, menu) {
   $(menu).style.display = 'none';
   $('#lobby-room-info').style.display = 'block';
   $('#lobby-client-wait').style.display = 'block';
-  $('#lobby-room-code').textContent = code;
+  $('#lobby-room-code').textContent = Network.roomCode;
   $('#lobby-status').textContent = 'Connected! Waiting for host...';
 }
 
-function joinErrorMessage(err) {
-  const message = err.message || '';
-  if (/^(Game version mismatch|Name already taken|That name is reserved|Enter a name of)/.test(message)) return message;
-  return message.includes('timed out')
-    ? 'Connection timed out - is the host still in the lobby?'
-    : 'Could not connect - check the code and try again';
+function connectionErrorMessage(err) {
+  const message = err.message || 'Unknown connection error';
+  if (!err.type) return message;
+  const detail = ' (' + err.type + '): ' + message;
+  if (err.type === 'peer-unavailable') return 'Room not found. Check the code and ask the host to reopen the room.' + detail;
+  if (err.type === 'unavailable-id') return 'Room ID already taken. Try hosting again.' + detail;
+  if (err.type === 'webrtc') return 'WebRTC connection failed. Check both devices’ networks.' + detail;
+  return 'PeerJS error' + detail;
 }
 
 $('#join-game-btn').addEventListener('click', async () => {
   const name = $('#lobby-name-input').value.trim();
-  const code = $('#room-code-input').value.trim().toUpperCase();
+  const code = $('#room-code-input').value;
   if (!name) {
     $('#lobby-name-error').style.display = 'block';
     $('#lobby-name-input').focus();
-    return;
-  }
-  if (!code || code.length !== 4) {
-    $('#lobby-join-error').textContent = 'Enter a 4-letter room code';
-    $('#lobby-join-error').style.display = 'block';
-    $('#room-code-input').focus();
     return;
   }
   $('#lobby-join-error').style.display = 'none';
@@ -2148,7 +2151,7 @@ $('#join-game-btn').addEventListener('click', async () => {
     await joinRemoteRoom(code, name, '#lobby-menu');
   } catch (err) {
     console.error('[Join]', err);
-    $('#lobby-join-error').textContent = joinErrorMessage(err);
+    $('#lobby-join-error').textContent = connectionErrorMessage(err);
     $('#lobby-join-error').style.display = 'block';
     $('#join-game-btn').disabled = false;
     $('#join-game-btn').textContent = 'Join';
@@ -2160,7 +2163,7 @@ $('#room-code-input').addEventListener('input', () => {
 });
 
 $('#lobby-start-btn').addEventListener('click', () => {
-  if (!Network.isHost || state._phase !== 'idle') return;
+  if (!Network.hostReady || state._phase !== 'idle') return;
   const players = Network.getPlayerList();
   if (players.length < 3) return;
 
@@ -2236,7 +2239,7 @@ $('#direct-join-btn').addEventListener('click', async () => {
     await joinRemoteRoom(state._joinRoomCode, name, '#lobby-join-direct');
   } catch (err) {
     console.error('[Direct join]', err);
-    $('#direct-join-error').textContent = joinErrorMessage(err);
+    $('#direct-join-error').textContent = connectionErrorMessage(err);
     $('#direct-join-error').style.display = 'block';
     $('#direct-join-btn').disabled = false;
     $('#direct-join-btn').textContent = 'Join Game';
