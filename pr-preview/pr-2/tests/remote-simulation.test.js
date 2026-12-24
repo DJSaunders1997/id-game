@@ -83,6 +83,10 @@ class El {
       contains: c => classes.has(c),
     };
   }
+  set textContent(value) { this._text = String(value); this._html = ''; this.children = []; }
+  get textContent() { return this._text || ''; }
+  set innerHTML(value) { this._html = String(value); this._text = ''; this.children = []; }
+  get innerHTML() { return this._html || ''; }
   get parentElement() {
     if (!this._parent) this._parent = new El(this.sel + ':parent');
     return this._parent;
@@ -189,9 +193,14 @@ function makePlayer(hub) {
   const sandbox = {
     console,
     Peer: makePeerClass(hub),
+    crypto: require('node:crypto').webcrypto,
+    Date: class extends Date { static now() { return clock.now; } },
     document: {
       querySelector: el,
-      querySelectorAll: () => [],
+      querySelectorAll: sel => sel === '.screen'
+        ? [...registry.entries()].filter(([key]) => /^#screen-[^ ]+$/.test(key)).map(([, node]) => node)
+        : sel === '#screen-pass .pass-device .instruction'
+          ? [el('#pass-instruction-1'), el('#pass-instruction-2')] : [],
       getElementById: id => el('#' + id),
       createElement: tag => new El(tag),
     },
@@ -218,7 +227,7 @@ function makePlayer(hub) {
   for (const code of SCRIPTS) vm.runInContext(code, sandbox);
   vm.runInContext(
     'globalThis.__t = { Network, esc, startTimer, hostHandleMessage,' +
-    ' clientHandleMessage, clientShowGuessScreen, networkShowResults,' +
+    ' clientHandleMessage, clientShowGuessScreen, finishRound, turnMessage,' +
     ' recordNetworkGuess, buildGuessOptions, showGuessScreen,' +
     ' get state() { return state; } };',
     sandbox);
@@ -267,8 +276,6 @@ async function testEscaping() {
   st.players = ['A', 'B', 'C'];
   st.rankerIndex = 0;
   st.currentPrompt = 'Correct "prompt"';
-  st.decoyPrompts = [];
-  st._decoyForPrompt = null;
   st.promptPool = ['Correct "prompt"', 'd1', 'd2', 'd3'].map(text => ({ text, creator: null }));
   st.guesses = {};
   st.currentRanking = ['B', 'C'];
@@ -394,13 +401,13 @@ async function testFullGame() {
       // Invalid guesses are rejected: wrong sender peer, non-option prompt.
       const clientGuesser = guessers.find(g => g !== 'Host');
       host.t.hostHandleMessage('bogus-peer',
-        { type: 'guessed', playerName: clientGuesser, prompt: hs.currentPrompt });
+        host.t.turnMessage({ type: 'guessed', playerName: clientGuesser, prompt: hs.currentPrompt }));
       check('guess from wrong peer rejected', !hs.guesses[clientGuesser]);
       host.t.hostHandleMessage(hs.peerMap[clientGuesser],
-        { type: 'guessed', playerName: clientGuesser, prompt: 'not an option' });
+        host.t.turnMessage({ type: 'guessed', playerName: clientGuesser, prompt: 'not an option' }));
       check('non-option guess rejected', !hs.guesses[clientGuesser]);
       host.t.hostHandleMessage(hs.peerMap[ranker],
-        { type: 'guessed', playerName: ranker, prompt: hs.currentPrompt });
+        host.t.turnMessage({ type: 'guessed', playerName: ranker, prompt: hs.currentPrompt }));
       check('ranker guess rejected', !hs.guesses[ranker]);
     }
 
@@ -417,21 +424,53 @@ async function testFullGame() {
     check(`turn ${turn}: host Next hidden in network mode`,
       host.el('#next-round-btn').style.display === 'none');
     // Duplicate results / advance attempts do nothing.
-    host.t.networkShowResults();
+    host.t.finishRound();
     host.el('#next-round-btn').click();
     await flush();
     check(`turn ${turn}: duplicate result/Next ignored`, counts.result === turn);
 
-    await advance(8000); // auto-advance owns the next turn
+    await advance(1000); // past the former 1200ms overlay callback
+    for (const name of names) {
+      const p = players[name];
+      check(`turn ${turn}: ${name} remains on result, overlay cleared`,
+        p.el('#screen-result').classList.contains('active') &&
+        !p.el('#screen-wait').classList.contains('active') &&
+        !p.el('#guess-overlay').classList.contains('visible') &&
+        p.t.state._phase === 'result' && p.t.state._resultsDone);
+      check(`turn ${turn}: ${name} shares host scores`,
+        JSON.stringify(p.t.state.scores) === JSON.stringify(hs.scores));
+    }
+    await advance(7000); // auto-advance owns the next turn
   }
 
   check('host and client rankers both covered',
     rankersSeen.includes('Host') && rankersSeen.some(r => r !== 'Host'));
   check('6 turns played (2 rounds x 3 players)', counts.result === 6);
   check('gameover broadcast exactly once', counts.gameover === 1);
-  check('host reached gameover screen', host.el('#screen-gameover').classList.contains('active'));
+  check('all reached gameover screen', names.every(n =>
+    players[n].el('#screen-gameover').classList.contains('active')));
+  // Each player ranks twice, guesses correctly four times, with full speed bonus.
+  check('final scores include streak, speed and ranker bonuses',
+    names.every(n => host.t.state.scores[n] === 1000));
+  check('client play again is host controlled', players.Bob.el('#play-again-btn').style.display === 'none');
   await advance(30000);
   check('no extra results/gameovers after game end', counts.result === 6 && counts.gameover === 1);
+  const previousGameId = host.t.state._gameId;
+  // Replaying a game resets its turn ID, but not its game ID guard.
+  host.el('#play-again-btn').click();
+  await flush();
+  const hs = host.t.state;
+  check('host replay starts a new game ID on all peers', hs._gameId !== previousGameId &&
+    hs._turnId === 1 && names.every(n => players[n].t.state._gameId === hs._gameId &&
+      players[n].t.state._phase === 'pick'));
+  await pickAndRank(host);
+  players.Bob.t.Network.sendToHost({
+    ...players.Bob.t.turnMessage({ type: 'guessed', playerName: 'Bob', prompt: hs.currentPrompt }),
+    gameId: previousGameId,
+  });
+  await flush();
+  check('previous game guess with same turn ID rejected', !Object.hasOwn(hs.guesses, 'Bob'));
+  clock.reset();
 }
 
 // ---------- 5. guess timer expiry: auto-guess + host authoritative expiry ----------
@@ -455,12 +494,282 @@ async function testGuessExpiry() {
   host.el('#confirm-ranking-btn').click();
   await flush();
   check('guessers got 3s timer', alice.el('#guess-timer').style.display === 'flex');
-  await advance(10000); // nobody guesses: auto-guess + authoritative expiry
+  const hs = host.t.state;
+  check('host deadline set before guessing', hs._guessDeadline === clock.now + 3000);
+  await advance(1000);
+  alice.el('#guess-options').onclick({ target: fakeBtn(hs.currentGuessOptions.indexOf(hs.currentPrompt)) });
+  await flush();
+  check('timed guess uses host wall clock', hs.guessTimestamps.Alice === 2);
+  // Simulate a throttled host event loop: wall clock passes deadline before timeout executes.
+  clock.now = hs._guessDeadline;
+  bob.t.Network.sendToHost(bob.t.turnMessage({ type: 'guessed', playerName: 'Bob', prompt: hs.currentPrompt }));
+  await flush();
+  check('guess rejected at deadline even before timeout callback', !Object.hasOwn(hs.guesses, 'Bob'));
+  await advance(0); // host expiry fills Bob, once; no client expiry message
+  check('late auto-fill earns no speed bonus', !Object.hasOwn(hs.guessTimestamps, 'Bob'));
   check('expiry filled guesses and showed one result', results === 1 &&
     !!host.t.state.guesses.Alice && !!host.t.state.guesses.Bob);
   await advance(8000); // auto-advance to turn 2, still no duplicate result
   check('no duplicate result after expiry advance', results === 1);
   clock.reset();
+}
+
+// ---------- Regression: forged, out-of-order and replayed gameplay ----------
+async function setupGame() {
+  clock.reset();
+  const hub = { peers: new Map(), seq: 0 };
+  const host = makePlayer(hub), alice = makePlayer(hub), bob = makePlayer(hub);
+  const code = await hostRoom(host, 'Host');
+  await joinRoom(alice, 'Alice', code);
+  await joinRoom(bob, 'Bob', code);
+  host.el('#lobby-start-btn').click();
+  await flush();
+  return { hub, host, alice, bob };
+}
+
+async function pickAndRank(player) {
+  player.el('#prompt-pick-options').onclick({ target: fakeBtn(0) });
+  player.el('#pick-prompt-btn').click();
+  await flush();
+  player.el('#confirm-ranking-btn').click();
+  await flush();
+}
+
+async function testProtocol() {
+  console.log('protocol regression');
+  const { host, alice, bob } = await setupGame();
+  const hs = host.t.state;
+  const originalGameId = hs._gameId;
+  const firstStart = { type: 'game-start', gameId: originalGameId, turnId: 0, phase: 'ready',
+    players: ['Host', 'Alice', 'Bob'], config: { timerSeconds: 120, totalRounds: 2 } };
+  // Complete turn one with actual UI and wire messages.
+  await pickAndRank(host);
+  const oldGuess = alice.t.turnMessage({ type: 'guessed', playerName: 'Alice', prompt: hs.currentPrompt });
+  for (const p of [alice, bob]) {
+    p.el('#guess-options').onclick({ target: fakeBtn(hs.currentGuessOptions.indexOf(hs.currentPrompt)) });
+  }
+  await flush();
+  await advance(8500);
+  check('remote ranker turn has matching game/turn/phase on all peers',
+    hs._turnId === 2 && hs._phase === 'pick' && [alice, bob].every(p =>
+      p.t.state._gameId === originalGameId && p.t.state._turnId === 2 && p.t.state._phase === 'pick'));
+
+  const send = async (player, body, override = {}) => {
+    player.t.Network.sendToHost({ ...player.t.turnMessage(body), ...override });
+    await flush();
+  };
+  const used = hs.usedPrompts.length;
+  for (const index of [-1, hs._pickOptions.length, 0.5, '0', 'constructor', '__proto__', null, undefined]) {
+    await send(alice, { type: 'picked-prompt', index });
+    check(`invalid pick index rejected: ${String(index)}`, hs._phase === 'pick' && hs.usedPrompts.length === used);
+  }
+  await send(alice, { type: 'picked-prompt', index: 0 }, { turnId: 1 });
+  await send(alice, { type: 'picked-prompt', index: 0 }, { gameId: 'other-game' });
+  await send(alice, { type: 'picked-prompt', index: 0 }, { turnId: undefined });
+  await send(bob, { type: 'picked-prompt', index: 0 });
+  await send(alice, { type: 'confirmed-ranking', ranking: ['Host', 'Bob'] }, { phase: 'rank' });
+  await send(alice, { type: 'sort-done' }, { phase: 'sort' });
+  await send(alice, { type: 'submitted-prompts', playerName: 'Alice', prompts: ['forged'] });
+  await send(alice, { type: 'voted', playerName: '__proto__', index: {} });
+  check('wrong game, turn, sender, phase and unsupported game transitions ignored',
+    hs._phase === 'pick' && hs.usedPrompts.length === used && hs._gameId === originalGameId);
+  // Acceptance must not depend on the invisible host pick button.
+  host.el('#pick-prompt-btn').disabled = true;
+  alice.el('#prompt-pick-options').onclick({ target: fakeBtn(0) });
+  alice.el('#pick-prompt-btn').click();
+  await flush();
+  check('valid remote pick accepted with disabled host UI', hs._phase === 'rank' && hs.usedPrompts.length === used + 1);
+  check('options not built before guessing', hs.currentGuessOptions.length === 0);
+  await send(bob, { type: 'guessed', playerName: 'Bob', prompt: hs.currentPrompt }, { phase: 'guess' });
+  check('premature guess rejected', hs._phase === 'rank' && !Object.hasOwn(hs.guesses, 'Bob'));
+  // Even stale options accidentally present cannot bypass the phase gate.
+  hs.currentGuessOptions = [hs.currentPrompt];
+  check('recording rejects guesses outside guessing even with valid option',
+    !host.t.recordNetworkGuess('Bob', hs.currentPrompt, hs.peerMap.Bob));
+  hs.currentGuessOptions = [];
+
+  const before = JSON.stringify(hs.currentRanking);
+  for (const ranking of [null, undefined, [], ['Host'], ['Host', 'Host'], ['Host', 'Alice'],
+    ['Host', 'Unknown'], ['Host', {}], ['Host', 'Bob', 'Alice'], { 0: 'Host', 1: 'Bob' }]) {
+    await send(alice, { type: 'confirmed-ranking', ranking });
+    check('invalid ranking rejected without mutation', hs._phase === 'rank' && JSON.stringify(hs.currentRanking) === before);
+  }
+  await send(bob, { type: 'confirmed-ranking', ranking: ['Host', 'Bob'] });
+  await send(alice, { type: 'sort-done' }, { phase: 'sort' });
+  check('wrong ranker or mode cannot finish ranking', hs._phase === 'rank');
+  alice.el('#confirm-ranking-btn').click();
+  await flush();
+  check('valid ranking opens guessing', hs._phase === 'guess' && hs.currentRanking.length === 2);
+  const guessHtml = bob.el('#guess-options').innerHTML;
+  host.t.Network.sendTo(hs.peerMap.Bob, host.t.turnMessage({
+    type: 'guess', options: ['stale'], guessers: ['Host', 'Bob'], ranker: 'Alice', timerSeconds: 120,
+  }));
+  await flush();
+  check('duplicate same-turn guess screen cannot replace authoritative options',
+    bob.el('#guess-options').innerHTML === guessHtml);
+  const ranking = JSON.stringify(hs.currentRanking);
+  await send(alice, { type: 'confirmed-ranking', ranking: [...hs.currentRanking].reverse() }, { phase: 'rank' });
+  await send(alice, { type: 'picked-prompt', index: 1 }, { phase: 'pick' });
+  check('duplicate pick/ranking messages cannot overwrite state', JSON.stringify(hs.currentRanking) === ranking &&
+    hs.usedPrompts.length === used + 1 && hs._phase === 'guess');
+  // Valid option, correct sender, but wrong game/turn or sender impersonation.
+  await send(bob, { type: 'guessed', playerName: 'Bob', prompt: hs.currentPrompt }, { turnId: 1 });
+  await send(bob, { type: 'guessed', playerName: 'Bob', prompt: hs.currentPrompt }, { gameId: 'other-game' });
+  await send(alice, { type: 'guessed', playerName: 'Bob', prompt: hs.currentPrompt });
+  alice.t.Network.sendToHost(oldGuess);
+  await flush();
+  check('stale and impersonated guesses rejected even with valid option', !Object.hasOwn(hs.guesses, 'Bob'));
+
+  const guessIndex = hs.currentGuessOptions.indexOf(hs.currentPrompt);
+  bob.el('#guess-options').onclick({ target: fakeBtn(guessIndex) });
+  await flush();
+  await send(bob, { type: 'guessed', playerName: 'Bob',
+    prompt: hs.currentGuessOptions.find(p => p !== hs.currentPrompt) });
+  check('duplicate guess cannot replace the original', hs.guesses.Bob === hs.currentPrompt);
+  // Host-side guesser remains functional.
+  host.el('#guess-options').onclick({ target: fakeBtn(guessIndex) });
+  await flush();
+  await advance(500);
+  const oldWait = { type: 'wait', gameId: originalGameId, turnId: 2, phase: 'guess', message: 'stale' };
+  host.t.Network.sendTo(hs.peerMap.Bob, oldWait);
+  host.t.Network.sendTo(hs.peerMap.Bob, firstStart);
+  await flush();
+  await advance(1200);
+  check('duplicate wait/start cannot overwrite client result',
+    bob.el('#screen-result').classList.contains('active') && bob.t.state._phase === 'result');
+  await advance(6800); // next turn
+  host.t.Network.sendTo(hs.peerMap.Bob, oldWait);
+  await flush();
+  check('older turn message ignored after advancing', bob.t.state._turnId === 3 && bob.t.state._phase === 'pick');
+  clock.reset();
+}
+
+// ---------- Regression: hostile result data, not executable HTML ----------
+async function testStructuredResults() {
+  console.log('structured results and score validation');
+  const { host, alice } = await setupGame();
+  await pickAndRank(host);
+  const hs = host.t.state;
+  const markup = '<img src=x onerror=alert(1)>';
+  const send = async msg => {
+    host.t.Network.sendTo(hs.peerMap.Alice, { ...host.t.turnMessage({}), ...msg });
+    await flush();
+  };
+  const result = {
+    type: 'result', phase: 'result', roundLabel: 'Round 1', prompt: markup, creator: markup,
+    ranker: 'Host', rows: [
+      { name: 'Alice', label: markup, points: 100 }, { name: 'Bob', label: '✗', points: 0 },
+      { name: 'Host', label: 'ranker', points: 25 },
+    ],
+    scores: { Host: 25, Alice: 100, Bob: 0 },
+    correctCount: 1, isLastTurn: false,
+    promptHtml: markup, roundScoresHtml: markup, bannerClass: markup,
+  };
+  for (const score of [markup, '100', null, -1, 0.5, Infinity, NaN, {}]) {
+    await send({ ...result, scores: { ...result.scores, Alice: score } });
+    check('malformed total score rejected without phase change', alice.t.state._phase === 'guess');
+  }
+  await send({ ...result, rows: [{ ...result.rows[0], points: markup }, ...result.rows.slice(1)] });
+  check('malformed round score rejected', alice.t.state._phase === 'guess');
+  await send({ type: 'result', phase: 'result', promptHtml: markup, roundScoresHtml: markup });
+  check('legacy HTML-only result rejected', alice.t.state._phase === 'guess');
+  await send(result);
+  check('valid structured result renders and stores scores', alice.t.state._phase === 'result' &&
+    alice.t.state.scores.Alice === 100 && alice.el('#screen-result').classList.contains('active'));
+  const prompt = alice.el('#result-prompt-text');
+  const rows = alice.el('#round-scores').children;
+  check('prompt and creator rendered as text, not markup', prompt.textContent === markup &&
+    prompt.children[0].textContent.includes(markup) && !prompt.innerHTML.includes('<img'));
+  check('labels and points rendered as text nodes', rows[0].children[0].children[0].textContent.includes(markup) &&
+    rows[0].children[1].textContent === '+100' && !alice.el('#round-scores').innerHTML.includes('<img'));
+  await send({ type: 'gameover', phase: 'gameover', scores: { ...result.scores, Alice: markup }, bestPromptHtml: markup });
+  check('invalid final score rejected', alice.t.state._phase === 'result');
+  await send({ type: 'gameover', phase: 'gameover', scores: result.scores, bestPromptHtml: markup });
+  check('gameover derives winner from numeric scores; ignores HTML', alice.el('#winner-text').textContent === 'Alice wins!' &&
+    alice.el('#best-prompt-result').innerHTML === '' && alice.el('#screen-gameover').classList.contains('active'));
+  clock.reset();
+}
+
+// ---------- Regression: name keys are never inherited ----------
+async function testNameKeys() {
+  console.log('reserved names and null-prototype maps');
+  clock.reset();
+  const hub = { peers: new Map(), seq: 0 };
+  const host = makePlayer(hub);
+  const code = await hostRoom(host, 'Host');
+  // Bypass joinRoom validation to exercise the host connection boundary.
+  async function rawJoin(name) {
+    const peer = new (makePeerClass(hub))();
+    const messages = [];
+    peer.on('open', () => peer.connect('rankguess-' + code, { metadata: { name } })
+      .on('data', data => messages.push(data)));
+    await flush();
+    return messages;
+  }
+  for (const name of [...Object.getOwnPropertyNames(Object.prototype), 'prototype']) {
+    const client = makePlayer(hub);
+    await assert.rejects(client.t.Network.joinRoom(code, name), /reserved/);
+    const messages = await rawJoin(name);
+    check(`reserved name rejected by both client and host: ${name}`,
+      messages[0]?.type === 'error' && /reserved/.test(messages[0].message));
+  }
+  for (const name of [null, {}, 42, '  ', 'x'.repeat(21)]) {
+    check('malformed raw metadata rejected', (await rawJoin(name))[0]?.type === 'error');
+  }
+  check('host normalizes raw client metadata', (await rawJoin(' Alice '))[0]?.type === 'joined' &&
+    host.t.Network.getPlayerList().some(p => p.name === 'Alice'));
+  check('normalized duplicate name rejected', (await rawJoin('Alice'))[0]?.type === 'error');
+  // Local names can still include builtin keys without corrupting scores.
+  const local = makePlayer(hub);
+  const st = local.t.state;
+  st.players = ['__proto__', 'isPrototypeOf', 'constructor'];
+  st.customPrompts = [];
+  st.activeCategories = ['standard'];
+  local.el('#start-game-btn').disabled = false;
+  local.el('#start-game-btn').click();
+  local.el('#ready-btn').click();
+  local.el('#prompt-pick-options').onclick({ target: fakeBtn(0) });
+  local.el('#pick-prompt-btn').click();
+  local.el('#confirm-ranking-btn').click();
+  for (const key of ['scores', 'roundScores', 'guesses', 'guessTimestamps', 'streaks', 'promptVotes', 'peerMap']) {
+    check(`null-prototype player dictionary after initialization: ${key}`, Object.getPrototypeOf(st[key]) === null);
+  }
+  for (const name of st.players.slice(1)) {
+    st.guesses[name] = st.currentPrompt;
+    st.guessTimestamps[name] = st.timerSeconds;
+  }
+  local.t.finishRound();
+  check('local prototype-like names score correctly', st.scores.__proto__ === 50 &&
+    st.scores.isPrototypeOf === 150 && st.scores.constructor === 150);
+  // The same local phase flow still supports physical sorting.
+  local.el('#play-again-btn').click();
+  st.playMode = 'physical';
+  local.el('#ready-btn').click();
+  local.el('#prompt-pick-options').onclick({ target: fakeBtn(0) });
+  local.el('#pick-prompt-btn').click();
+  check('physical mode uses sort phase', st._phase === 'sort');
+  local.el('#confirm-ranking-btn').click();
+  check('wrong local mode cannot skip sorting', st._phase === 'sort');
+  local.el('#sort-done-btn').click();
+  check('physical sort completes into guess phase', st._phase === 'guess');
+  clock.reset();
+}
+
+function testWorkflows() {
+  console.log('deployment workflow gates');
+  const dir = path.join(ROOT, '.github/workflows');
+  const publishers = fs.readdirSync(dir).filter(name => /\.ya?ml$/.test(name)).filter(name =>
+    /actions\/deploy-pages@|actions-gh-pages@|pr-preview-action@/.test(fs.readFileSync(path.join(dir, name), 'utf8')));
+  const pages = fs.readFileSync(path.join(dir, 'pages.yml'), 'utf8');
+  const tests = fs.readFileSync(path.join(dir, 'test.yml'), 'utf8');
+  check('one production publisher, no same-origin previews', publishers.join(',') === 'pages.yml' &&
+    !fs.existsSync(path.join(dir, 'preview.yml')) && !fs.existsSync(path.join(dir, 'deploy.yml')));
+  check('production depends on reusable CI for same commit',
+    /test:\s+uses: \.\/\.github\/workflows\/test\.yml/.test(pages) &&
+    /deploy:\s+needs: test/.test(pages) && /workflow_call:/.test(tests) &&
+    [pages, tests].every(yml => yml.includes('ref: ${{ github.sha }}')) &&
+    tests.includes('node tests/remote-simulation.test.js') &&
+    pages.includes('actions/deploy-pages@') && pages.includes('path: _site'));
 }
 
 (async () => {
@@ -469,6 +778,10 @@ async function testGuessExpiry() {
   await testDuplicateName();
   await testFullGame();
   await testGuessExpiry();
+  await testProtocol();
+  await testStructuredResults();
+  await testNameKeys();
+  testWorkflows();
   console.log(`\nALL PASS (${passed} checks)`);
 })().catch(err => {
   console.error('\nFAIL:', err.message);
