@@ -147,38 +147,80 @@ function makePeerClass(hub) {
     }
   }
   class FakePeer {
-    constructor(id) {
+    constructor(id, options) {
       this.id = id || `peer-${++hub.seq}`;
+      this.options = options;
       this.handlers = {};
       this.conns = [];
-      if (hub.peers.has(this.id)) {
-        queueMicrotask(() => this.emit('error', { type: 'unavailable-id', message: 'taken' }));
-      } else {
+      this.open = this.disconnected = this.destroyed = false;
+      this.register();
+    }
+    register() {
+      if (hub.registrationDelay === Infinity) return;
+      const ready = () => {
+        if (this.destroyed) return;
+        const error = hub.registrationError;
+        if (error) { this.emit('error', error); return; }
+        if (hub.peers.has(this.id)) {
+          this.emit('error', { type: 'unavailable-id', message: 'taken' });
+          return;
+        }
         hub.peers.set(this.id, this);
-        queueMicrotask(() => this.emit('open', this.id));
-      }
+        this.open = true;
+        this.emit('open', this.id);
+      };
+      if (hub.registrationDelay) clock.setTimeout(ready, hub.registrationDelay);
+      else queueMicrotask(ready);
     }
     on(ev, fn) { (this.handlers[ev] ||= []).push(fn); }
     emit(ev, ...a) { (this.handlers[ev] || []).forEach(fn => fn(...a)); }
     connect(remoteId, opts = {}) {
+      hub.lastTarget = remoteId;
+      if (hub.connectError) {
+        this.emit('error', hub.connectError);
+        return;
+      }
       const mine = new FakeConn(remoteId, opts.metadata);
       const theirs = new FakeConn(this.id, opts.metadata);
       mine.other = theirs; theirs.other = mine;
       this.conns.push(mine);
       const remote = hub.peers.get(remoteId);
-      queueMicrotask(() => {
-        if (!remote) { mine.emit('error', new Error('peer-unavailable')); return; }
+      if (hub.connectionDelay === Infinity) return mine;
+      const connect = () => {
+        if (this.destroyed) return;
+        // PeerJS reports a nonexistent destination on the Peer, not the DataConnection.
+        if (!remote || !remote.open) {
+          this.emit('error', { type: 'peer-unavailable', message: 'Could not connect to peer ' + remoteId });
+          return;
+        }
         remote.conns.push(theirs);
-        remote.emit('connection', theirs); // host registers its open handler here
+        remote.emit('connection', theirs);
+        if (hub.connectionError) { mine.emit('error', hub.connectionError); return; }
+        if (hub.closeBeforeOpen) { mine.emit('close'); return; }
         mine.open = true; theirs.open = true;
         theirs.emit('open');
         mine.emit('open');
-      });
+      };
+      if (hub.connectionDelay) clock.setTimeout(connect, hub.connectionDelay);
+      else queueMicrotask(connect);
       return mine;
     }
+    disconnect() {
+      this.open = false;
+      this.disconnected = true;
+      if (hub.peers.get(this.id) === this) hub.peers.delete(this.id);
+      this.emit('disconnected');
+    }
+    reconnect() {
+      this.disconnected = false;
+      this.register();
+    }
     destroy() {
-      hub.peers.delete(this.id);
+      this.open = false;
+      this.destroyed = true;
+      if (hub.peers.get(this.id) === this) hub.peers.delete(this.id);
       this.conns.forEach(c => { c.open = false; if (c.other) c.other.open = false; });
+      this.emit('close');
     }
   }
   return FakePeer;
@@ -427,7 +469,7 @@ async function testVersionAcknowledgement() {
     gameStart,
   ];
   for (let i = 0; i < invalidAcks.length; i++) {
-    const code = 'OLD' + String(i);
+    const code = 'OLD' + 'ABCD'[i];
     await rawHost(code, [invalidAcks[i], validAck, gameStart]);
     const fresh = makePlayer(hub);
     await joinRoom(fresh, 'Fresh', code);
@@ -458,6 +500,129 @@ async function testVersionAcknowledgement() {
   check('versioned ack initialises client before immediate game-start, without resetting it afterward',
     accepted.t.state.networkMode === 'client' && accepted.t.state._gameId === 'immediate-game' &&
     accepted.t.state._phase === 'ready' && accepted.el('#lobby-player-list').innerHTML.includes('OldHost'));
+  clock.reset();
+}
+
+// ---------- Regression: diagnose signaling, channel and acknowledgement separately ----------
+async function testPeerTransport() {
+  console.log('PeerJS registration and join failure stages');
+  clock.reset();
+  const hub = { peers: new Map(), seq: 0, registrationDelay: 8000 };
+  const host = makePlayer(hub);
+  vm.runInContext('Math.random = () => 0.5', host.sandbox);
+  const code = await hostRoom(host, 'Host');
+  const id = 'rankguess-' + code;
+  check('host code not displayed before signaling registration', !host.t.Network.hostReady &&
+    !hub.peers.has(id) && host.el('#lobby-room-code').textContent === '');
+  await advance(8000);
+  const hostPeer = hub.peers.get(id);
+  check('host publishes the exact registered room ID', hostPeer?.id === id &&
+    host.t.Network.hostReady && host.el('#lobby-room-code').textContent === code);
+  check('uses bundled PeerJS ICE defaults, no stale custom public relay', !hostPeer.options.config);
+
+  hub.connectionDelay = 20000;
+  const slow = makePlayer(hub);
+  await joinRoom(slow, 'Slow', ' ' + code.toLowerCase() + ' ');
+  await advance(8000);
+  check('client targets the same normalized room peer ID', hub.lastTarget === id && !hub.peers.get('peer-1').options.config);
+  await advance(12000);
+  check('slow join is still connecting after original 10s deadline', !slow.el('#lobby-join-error').textContent &&
+    slow.el('#join-game-btn').disabled && slow.t.state.networkMode !== 'client');
+  await advance(8000);
+  check('slow WebRTC join succeeds with matching metadata and ack', slow.t.state.networkMode === 'client' &&
+    host.t.Network.playerCount === 2);
+  await advance(60000);
+  check('successful join clears all join timers', slow.t.Network.isNetworked &&
+    slow.t.state.networkMode === 'client' && !slow.el('#lobby-join-error').textContent);
+
+  hub.registrationDelay = hub.connectionDelay = 0;
+  const third = makePlayer(hub);
+  await joinRoom(third, 'Third', code);
+  check('registered host can start with three matching players', !host.el('#lobby-start-btn').disabled);
+  hub.registrationDelay = 5000;
+  hostPeer.disconnect();
+  check('signaling loss disables host start and shows warning', !host.t.Network.hostReady &&
+    host.el('#lobby-start-btn').disabled && /signaling/.test(host.el('#lobby-status').textContent));
+  await advance(5000);
+  check('host reconnects on the same ID and re-enables start', hub.peers.get(id) === hostPeer &&
+    host.t.Network.roomCode === code && host.el('#lobby-room-code').textContent === code &&
+    host.t.Network.hostReady && !host.el('#lobby-start-btn').disabled);
+  hub.registrationDelay = 0;
+  const fourth = makePlayer(hub);
+  await joinRoom(fourth, 'Fourth', code);
+  check('clients can join the original room after host reconnects', fourth.t.state.networkMode === 'client');
+
+  // Host-side registration failures cannot leave a stale advertised room.
+  const collision = makePlayer(hub);
+  vm.runInContext('Math.random = () => 0', collision.sandbox);
+  const occupied = new (makePeerClass(hub))('rankguess-AAAA');
+  await flush();
+  await hostRoom(collision, 'Collision');
+  check('initial ID collision is visible, not silently retried', /unavailable-id/.test(collision.el('#lobby-name-error').textContent) &&
+    !collision.t.Network.isNetworked && collision.el('#lobby-room-code').textContent === '' &&
+    hub.peers.get('rankguess-AAAA') === occupied);
+  hub.registrationDelay = Infinity;
+  const stuckHost = makePlayer(hub);
+  await hostRoom(stuckHost, 'Stuck');
+  await advance(30000);
+  check('host registration timeout returns to host form', /registering host.*30s/.test(stuckHost.el('#lobby-name-error').textContent) &&
+    !stuckHost.t.Network.isNetworked && !stuckHost.el('#host-game-btn').disabled);
+
+  // Each failure has a distinct user-facing cause and leaves the join form retryable.
+  hub.registrationDelay = 0;
+  const missing = makePlayer(hub, { search: '?room=ZZZZ' });
+  missing.el('#direct-name-input').value = 'Missing';
+  missing.el('#direct-join-btn').click();
+  await flush();
+  check('missing peer is reported as peer-unavailable, including the exact target', /Room not found.*peer-unavailable.*rankguess-ZZZZ/.test(
+    missing.el('#direct-join-error').textContent) && !missing.t.Network.isNetworked && !missing.el('#direct-join-btn').disabled);
+
+  const invalid = makePlayer(hub);
+  await joinRoom(invalid, 'Invalid', 'NM-1');
+  check('invalid room code rejected before any PeerJS connection', /4-letter room code/.test(
+    invalid.el('#lobby-join-error').textContent) && !invalid.t.Network.isNetworked && !invalid.el('#join-game-btn').disabled);
+  const missingNormal = makePlayer(hub);
+  await joinRoom(missingNormal, 'Missing', 'ZZZZ');
+  check('typed missing room error also shown in normal join form', /peer-unavailable.*rankguess-ZZZZ/.test(
+    missingNormal.el('#lobby-join-error').textContent) && !missingNormal.t.Network.isNetworked);
+
+  async function failedJoin(label, settings, delay, expected) {
+    Object.assign(hub, settings);
+    const client = makePlayer(hub);
+    await joinRoom(client, 'Fail', code);
+    await advance(delay);
+    check(label, expected.test(client.el('#lobby-join-error').textContent) &&
+      !client.t.Network.isNetworked && client.t.state.networkMode !== 'client' &&
+      !client.el('#join-game-btn').disabled);
+    for (const key of Object.keys(settings)) delete hub[key];
+  }
+  await failedJoin('signaling registration timeout is distinct', { registrationDelay: Infinity }, 30000, /registering with PeerJS signaling.*30s/);
+  await failedJoin('typed signaling error is preserved', { registrationError: { type: 'server-error', message: 'server down' } }, 0, /server-error.*server down/);
+  await failedJoin('synchronous connect error does not dereference undefined', { connectError: { type: 'disconnected', message: 'socket lost' } }, 0, /disconnected.*socket lost/);
+  await failedJoin('WebRTC negotiation timeout is distinct', { connectionDelay: Infinity }, 45000, /WebRTC connection.*timed out.*45s/);
+  await failedJoin('typed data-channel error is preserved', { connectionError: { type: 'webrtc', message: 'ICE failed' } }, 0, /webrtc.*ICE failed/);
+  await failedJoin('early close is not misreported as a timeout', { closeBeforeOpen: true }, 0, /closed before join was acknowledged/);
+
+  const silent = new (makePeerClass(hub))('rankguess-SLNT');
+  await flush();
+  const noAck = makePlayer(hub);
+  await joinRoom(noAck, 'NoAck', 'SLNT');
+  await advance(15000);
+  check('open data channel without host acknowledgement has its own timeout', /did not acknowledge join.*15s/.test(
+    noAck.el('#lobby-join-error').textContent) && !noAck.t.Network.isNetworked && !noAck.el('#join-game-btn').disabled);
+  silent.conns[0].other.emit('data', { type: 'joined', version: BUILD_VERSION, players: ['NoAck'] });
+  check('late acknowledgement cannot admit a timed-out client', noAck.t.state.networkMode !== 'client');
+
+  hub.registrationDelay = 5000;
+  hostPeer.disconnect();
+  hub.registrationError = { type: 'unavailable-id', message: 'taken during reconnect' };
+  await advance(5000);
+  check('reconnect collision does not change advertised room ID', !host.t.Network.hostReady &&
+    host.t.Network.roomCode === code && host.el('#lobby-room-code').textContent === code &&
+    host.el('#lobby-start-btn').disabled && /unavailable-id.*taken during reconnect/.test(host.el('#lobby-status').textContent));
+  hostPeer.destroy();
+  check('host close preserves real PeerJS error', !host.t.Network.hostReady &&
+    host.el('#lobby-start-btn').disabled && /unavailable-id.*taken during reconnect/.test(host.el('#lobby-status').textContent));
   clock.reset();
 }
 
@@ -924,6 +1089,7 @@ function testWorkflows() {
   await testDuplicateName();
   await testVersions();
   await testVersionAcknowledgement();
+  await testPeerTransport();
   await testFullGame();
   await testGuessExpiry();
   await testProtocol();
