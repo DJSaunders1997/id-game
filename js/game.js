@@ -2627,8 +2627,11 @@ function clientShowGuessScreen(msg) {
     overlay.querySelector('.overlay-text').textContent = 'Guess locked in!';
     overlay.classList.add('visible');
 
+    const turnId = state._turnId;
     setTimeout(() => {
       overlay.classList.remove('visible');
+      // Last guess may already have triggered results; never overwrite them.
+      if (turnId !== state._turnId || state._resultsDone) return;
       showWaitScreen('Guess locked in!', 'Waiting for everyone to guess...', '', {
         players: guessers,
       });
