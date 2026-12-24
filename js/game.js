@@ -1,3 +1,15 @@
+// The Pages build stamps this alongside the script URLs and Network.VERSION.
+const GAME_VERSION = 'rg-build-v3';
+const gameScriptVersion = document.currentScript?.src
+  ? new URL(document.currentScript.src).searchParams.get('v') : null;
+
+function onlineVersion() {
+  if (gameScriptVersion !== GAME_VERSION || Network.version !== GAME_VERSION) {
+    throw new Error('Game version mismatch. Refresh the game on every device, then create a new room and rejoin.');
+  }
+  return GAME_VERSION;
+}
+
 // ============================================================
 //  LOCAL STORAGE
 // ============================================================
@@ -2051,7 +2063,7 @@ $('#host-game-btn').addEventListener('click', async () => {
   $('#host-game-btn').textContent = 'Creating...';
 
   try {
-    const code = await Network.createRoom(name);
+    const code = await Network.createRoom(name, onlineVersion());
     resetNetworkGame();
     state.networkMode = 'host';
 
@@ -2078,18 +2090,39 @@ $('#host-game-btn').addEventListener('click', async () => {
       Network.broadcast({ type: 'lobby-update', players: Network.getPlayerList().map(p => p.name) });
     });
 
+    Network.on('version-mismatch', () => {
+      $('#lobby-status').textContent = 'Game version mismatch. Refresh all devices, then create a new room and rejoin.';
+    });
     Network.on('message', hostHandleMessage);
 
     renderLobbyPlayers();
   } catch (err) {
     console.error('[Host]', err);
-    $('#lobby-name-error').textContent = /^(That name is reserved|Enter a name of)/.test(err.message)
+    $('#lobby-name-error').textContent = /^(Game version mismatch|That name is reserved|Enter a name of)/.test(err.message)
       ? err.message : 'Could not create room - PeerJS server may be down, try again';
     $('#lobby-name-error').style.display = 'block';
     $('#host-game-btn').disabled = false;
     $('#host-game-btn').textContent = 'Host Game';
   }
 });
+
+async function joinRemoteRoom(code, name, menu) {
+  Network.on('message', clientHandleMessage);
+  await Network.joinRoom(code, name, onlineVersion());
+  $(menu).style.display = 'none';
+  $('#lobby-room-info').style.display = 'block';
+  $('#lobby-client-wait').style.display = 'block';
+  $('#lobby-room-code').textContent = code;
+  $('#lobby-status').textContent = 'Connected! Waiting for host...';
+}
+
+function joinErrorMessage(err) {
+  const message = err.message || '';
+  if (/^(Game version mismatch|Name already taken|That name is reserved|Enter a name of)/.test(message)) return message;
+  return message.includes('timed out')
+    ? 'Connection timed out - is the host still in the lobby?'
+    : 'Could not connect - check the code and try again';
+}
 
 $('#join-game-btn').addEventListener('click', async () => {
   const name = $('#lobby-name-input').value.trim();
@@ -2112,27 +2145,10 @@ $('#join-game-btn').addEventListener('click', async () => {
   $('#join-game-btn').textContent = '...';
 
   try {
-    Network.on('message', clientHandleMessage); // before join: ack/lobby-update
-    const ack = await Network.joinRoom(code, name);
-    resetNetworkGame();
-    state.networkMode = 'client';
-
-    $('#lobby-menu').style.display = 'none';
-    $('#lobby-room-info').style.display = 'block';
-    $('#lobby-client-wait').style.display = 'block';
-    $('#lobby-room-code').textContent = code;
-    if (!ack?.players) {
-      $('#lobby-player-list').innerHTML = `<div class="player-chip">${esc(name)} (you)</div>`;
-    }
-    $('#lobby-status').textContent = 'Connected! Waiting for host...';
+    await joinRemoteRoom(code, name, '#lobby-menu');
   } catch (err) {
     console.error('[Join]', err);
-    const msg = /^(Name already taken|That name is reserved|Enter a name of)/.test(err.message)
-      ? err.message
-      : err.message?.includes('timed out')
-      ? 'Connection timed out - is the host still in the lobby?'
-      : 'Could not connect - check the code and try again';
-    $('#lobby-join-error').textContent = msg;
+    $('#lobby-join-error').textContent = joinErrorMessage(err);
     $('#lobby-join-error').style.display = 'block';
     $('#join-game-btn').disabled = false;
     $('#join-game-btn').textContent = 'Join';
@@ -2217,27 +2233,10 @@ $('#direct-join-btn').addEventListener('click', async () => {
   $('#direct-join-btn').textContent = 'Joining...';
 
   try {
-    Network.on('message', clientHandleMessage); // before join: ack/lobby-update
-    const ack = await Network.joinRoom(state._joinRoomCode, name);
-    resetNetworkGame();
-    state.networkMode = 'client';
-
-    $('#lobby-join-direct').style.display = 'none';
-    $('#lobby-room-info').style.display = 'block';
-    $('#lobby-client-wait').style.display = 'block';
-    $('#lobby-room-code').textContent = state._joinRoomCode;
-    if (!ack?.players) {
-      $('#lobby-player-list').innerHTML = `<div class="player-chip">${esc(name)} (you)</div>`;
-    }
-    $('#lobby-status').textContent = 'Connected! Waiting for host...';
+    await joinRemoteRoom(state._joinRoomCode, name, '#lobby-join-direct');
   } catch (err) {
     console.error('[Direct join]', err);
-    const msg = /^(Name already taken|That name is reserved|Enter a name of)/.test(err.message)
-      ? err.message
-      : err.message?.includes('timed out')
-      ? 'Connection timed out - is the host still in the lobby?'
-      : 'Could not connect - check the code and try again';
-    $('#direct-join-error').textContent = msg;
+    $('#direct-join-error').textContent = joinErrorMessage(err);
     $('#direct-join-error').style.display = 'block';
     $('#direct-join-btn').disabled = false;
     $('#direct-join-btn').textContent = 'Join Game';
@@ -2316,8 +2315,8 @@ function acceptClientPhase(msg, phase) {
 
 function clientHandleMessage(from, msg) {
   if (from !== 'host' || !msg || typeof msg !== 'object') return;
-  // Lobby acknowledgements arrive before joinRoom() resolves.
-  if (state.networkMode !== 'client' && !['joined', 'lobby-update'].includes(msg.type)) return;
+  // Only Network's validated joined acknowledgement may initialise a client.
+  if (state.networkMode !== 'client' && msg.type !== 'joined') return;
   switch (msg.type) {
     case 'error': {
       // Rejected by host (e.g. duplicate name) — reset to join form
@@ -2344,6 +2343,12 @@ function clientHandleMessage(from, msg) {
     }
 
     case 'joined':
+      if (state.networkMode !== 'client') {
+        resetNetworkGame();
+        state.networkMode = 'client';
+      }
+      // Render the authenticated roster immediately.
+      // falls through
     case 'lobby-update': {
       const el = $('#lobby-player-list');
       el.innerHTML = msg.players.map(name =>
