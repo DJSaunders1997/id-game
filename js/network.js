@@ -154,9 +154,7 @@ const Network = (() => {
       }
 
       connections.set(conn.peer, { conn, name: playerName });
-      conn.on('data', data => {
-        if (connections.get(conn.peer)?.conn === conn) emit('message', conn.peer, data);
-      });
+      conn.on('data', (data) => emit('message', conn.peer, data));
       conn.send({ type: 'joined', version: VERSION, players: getPlayerList().map(p => p.name) });
       conn.on('close', () => {
         if (connections.get(conn.peer)?.conn !== conn) return;
