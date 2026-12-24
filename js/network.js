@@ -16,24 +16,22 @@ const Network = (() => {
   let _isHost = false;
   let _myName = '';
   let handlers = {};
-  let pendingJoin = null; // {timer} while joinRoom() awaits host ack
+  let pendingTimer, rejectPending;
 
-  // WebRTC needs STUN to discover public IPs and TURN to relay traffic when
-  // direct connections fail (e.g. phones on mobile data, strict NAT/firewalls).
-  // Without TURN, connections between devices on different networks silently fail.
-  const peerConfig = {
-    config: {
-      iceServers: [
-        { urls: 'stun:stun.l.google.com:19302' },
-        { urls: 'stun:stun1.l.google.com:19302' },
-        { urls: 'stun:freestun.net:3478' },
-        { urls: 'turn:freestun.net:3478', username: 'free', credential: 'free' },
-      ],
-    },
-    debug: 1,
-  };
-
+  // Use PeerJS's bundled ICE servers, rather than an unmaintained public relay.
+  const peerConfig = { debug: 2 };
+  const roomPeerId = code => 'rankguess-' + code;
   function log(...args) { console.log('[Network]', ...args); }
+
+  function waitFor(fail, ms, message) {
+    clearTimeout(pendingTimer);
+    pendingTimer = setTimeout(() => fail(new Error(message)), ms);
+  }
+
+  function clearPending() {
+    clearTimeout(pendingTimer);
+    rejectPending = null;
+  }
 
   function generateCode() {
     const c = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
@@ -56,41 +54,83 @@ const Network = (() => {
   function createRoom(name, gameVersion) {
     return new Promise((resolve, reject) => {
       requireVersion(gameVersion);
-      name = normalizeName(name);
-      _myName = name;
+      if (peer) throw new Error('Already connecting or connected');
+      _myName = normalizeName(name);
       roomCode = generateCode();
-      _isHost = true;
-      log('Creating room', roomCode);
-      peer = new Peer('rankguess-' + roomCode, peerConfig);
-
-      peer.on('open', (id) => { log('Host registered as', id); resolve(roomCode); });
-      peer.on('error', (err) => {
-        log('Host error:', err.type, err.message);
-        if (err.type === 'unavailable-id') {
-          roomCode = generateCode();
-          peer.destroy();
-          log('Retrying with code', roomCode);
-          peer = new Peer('rankguess-' + roomCode, peerConfig);
-          peer.on('open', (id) => { log('Host registered as', id); resolve(roomCode); });
-          peer.on('error', reject);
-          peer.on('connection', handleIncoming);
-        } else {
+      const id = roomPeerId(roomCode);
+      log('Registering host', id);
+      const hostingPeer = peer = new Peer(id, peerConfig);
+      let reconnecting = false, lastError;
+      const fail = err => {
+        if (peer !== hostingPeer) return;
+        log('Host error:', id, err.type, err.message);
+        if (!_isHost) {
+          clearPending();
+          destroy();
           reject(err);
+        } else {
+          if (err.type) lastError = err;
+          emit('host-status', err);
+        }
+      };
+      rejectPending = reject;
+      waitFor(fail, 30000, 'Timed out registering host with PeerJS (30s). Check your connection.');
+
+      hostingPeer.on('open', registeredId => {
+        if (peer !== hostingPeer) return;
+        if (registeredId !== id) {
+          const err = new Error('Host registered with the wrong room ID. Refresh and create a new room.');
+          if (_isHost) hostingPeer.destroy();
+          fail(err);
+          return;
+        }
+        log('Host registered as', registeredId);
+        reconnecting = false;
+        lastError = null;
+        clearPending();
+        if (_isHost) emit('host-status', null);
+        else {
+          _isHost = true;
+          resolve(roomCode);
         }
       });
-
-      peer.on('connection', handleIncoming);
+      hostingPeer.on('error', fail);
+      hostingPeer.on('disconnected', () => {
+        if (peer !== hostingPeer) return;
+        if (!_isHost) {
+          fail(new Error('Disconnected from PeerJS signaling while registering host. Try again.'));
+          return;
+        }
+        fail(lastError || new Error(reconnecting
+          ? 'Host signaling disconnected again. Refresh and create a new room.'
+          : 'Host disconnected from PeerJS signaling. Keep this tab open; reconnecting...'));
+        if (peer === hostingPeer && !reconnecting && !hostingPeer.destroyed) {
+          reconnecting = true;
+          try { hostingPeer.reconnect(); } catch (err) { fail(err); }
+        }
+      });
+      hostingPeer.on('close', () => fail(lastError || new Error('Host connection closed. Refresh and create a new room.')));
+      hostingPeer.on('connection', conn => {
+        if (peer !== hostingPeer || !_isHost) { conn.close(); return; }
+        handleIncoming(conn, hostingPeer);
+      });
     });
   }
 
   function rejectConnection(conn, message) {
     conn.send({ type: 'error', message });
-    setTimeout(() => conn.close(), 100);
+    setTimeout(() => conn.close(), 1000);
   }
 
-  function handleIncoming(conn) {
+  function handleIncoming(conn, hostingPeer) {
     log('Incoming connection from', conn.peer);
+    conn.on('error', err => {
+      if (peer !== hostingPeer) return;
+      log('Incoming WebRTC error:', conn.peer, err.type, err.message);
+      emit('host-status', err);
+    });
     conn.on('open', () => {
+      if (peer !== hostingPeer) { conn.close(); return; }
       if (conn.metadata?.version !== VERSION) {
         rejectConnection(conn, VERSION_ERROR);
         emit('version-mismatch');
@@ -117,6 +157,7 @@ const Network = (() => {
       conn.on('data', (data) => emit('message', conn.peer, data));
       conn.send({ type: 'joined', version: VERSION, players: getPlayerList().map(p => p.name) });
       conn.on('close', () => {
+        if (connections.get(conn.peer)?.conn !== conn) return;
         connections.delete(conn.peer);
         emit('player-leave', conn.peer);
       });
@@ -127,34 +168,52 @@ const Network = (() => {
   function joinRoom(code, name, gameVersion) {
     return new Promise((resolve, reject) => {
       requireVersion(gameVersion);
+      if (peer) throw new Error('Already connecting or connected');
       name = normalizeName(name);
+      code = typeof code === 'string' ? code.trim().toUpperCase() : '';
+      if (!/^[A-Z]{4}$/.test(code)) throw new Error('Enter a 4-letter room code');
       _myName = name;
-      roomCode = code.toUpperCase();
-      _isHost = false;
-      log('Joining room', roomCode, 'as', name);
+      roomCode = code;
+      const id = roomPeerId(code);
+      log('Joining', id, 'as', name);
       const joiningPeer = peer = new Peer(undefined, peerConfig);
       let joined = false;
 
-      const fail = (err) => {
-        if (joined || peer !== joiningPeer) return;
-        clearTimeout(pendingJoin?.timer);
-        pendingJoin = null;
-        // Invalidate the failed connection before destroy can dispatch close/data.
-        peer = null;
-        hostConn = null;
-        try { joiningPeer.destroy(); } catch (_) {}
+      const fail = err => {
+        if (peer !== joiningPeer) return;
+        log('Join error:', id, err.type, err.message);
+        if (joined) return;
+        clearPending();
+        destroy();
         reject(err);
       };
-      pendingJoin = { timer: setTimeout(() => fail(new Error('Connection timed out')), 10000) };
+      rejectPending = reject;
+      waitFor(fail, 30000, 'Timed out registering with PeerJS signaling (30s). Check your connection.');
 
-      joiningPeer.on('open', (myId) => {
+      joiningPeer.on('open', myId => {
+        if (peer !== joiningPeer || hostConn) return;
+        log('Client registered as', myId, '- connecting to', id);
+        waitFor(fail, 45000, 'WebRTC connection to room ' + code + ' timed out (45s). Keep the host tab open and check your networks.');
+        let conn;
+        try {
+          conn = joiningPeer.connect(id, {
+            metadata: { name, version: VERSION },
+            reliable: true,
+          });
+        } catch (err) {
+          fail(err);
+          return;
+        }
+        // PeerJS can emit an error synchronously and return no connection.
         if (peer !== joiningPeer) return;
-        log('Client registered as', myId, '- connecting to host');
-        const conn = hostConn = joiningPeer.connect('rankguess-' + roomCode, {
-          metadata: { name, version: VERSION },
-          reliable: true,
+        if (!conn) { fail(new Error('PeerJS could not start the WebRTC connection.')); return; }
+        hostConn = conn;
+        conn.on('open', () => {
+          if (hostConn !== conn || joined) return;
+          log('Data channel open to', id, '- waiting for join acknowledgement');
+          waitFor(fail, 15000, 'Connected to room ' + code + ', but host did not acknowledge join (15s). Ask the host to refresh.');
         });
-        conn.on('data', (data) => {
+        conn.on('data', data => {
           if (hostConn !== conn) return;
           if (!joined) {
             if (data?.type === 'error') {
@@ -172,8 +231,7 @@ const Network = (() => {
               return;
             }
             joined = true;
-            clearTimeout(pendingJoin?.timer);
-            pendingJoin = null;
+            clearPending();
             log('Joined matching game version');
             resolve(data);
           }
@@ -181,13 +239,15 @@ const Network = (() => {
         });
         conn.on('close', () => {
           if (hostConn !== conn) return;
-          if (!joined) fail(new Error('Connection timed out'));
+          if (!joined) fail(new Error('WebRTC connection to room ' + code + ' closed before join was acknowledged.'));
           else emit('disconnected');
         });
         conn.on('error', fail);
       });
 
       joiningPeer.on('error', fail);
+      joiningPeer.on('disconnected', () => fail(new Error('Disconnected from PeerJS signaling while joining. Try again.')));
+      joiningPeer.on('close', () => fail(new Error('PeerJS connection closed while joining. Try again.')));
     });
   }
 
@@ -219,19 +279,24 @@ const Network = (() => {
   }
 
   function destroy() {
-    if (pendingJoin) { clearTimeout(pendingJoin.timer); pendingJoin = null; }
-    if (peer) peer.destroy();
+    const oldPeer = peer;
+    const cancel = rejectPending;
+    clearPending();
+    // Invalidate callbacks before PeerJS destroys sockets and connections.
     peer = null;
     connections.clear();
     hostConn = null;
     roomCode = '';
     _isHost = false;
     _myName = '';
+    oldPeer?.destroy();
+    cancel?.(new Error('Connection cancelled'));
   }
 
   return {
     get version() { return VERSION; },
     get isHost() { return _isHost; },
+    get hostReady() { return !!(_isHost && peer?.open && !peer.disconnected); },
     get isClient() { return !_isHost && hostConn !== null; },
     get isNetworked() { return peer !== null; },
     get roomCode() { return roomCode; },
